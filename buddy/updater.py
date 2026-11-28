@@ -1,20 +1,25 @@
-"""Checking GitHub for a newer version of Buddy, and applying it.
+"""Checking GitHub for a newer released version of Buddy, and applying it.
 
 Only ever runs because the user clicked "Check for updates" or "Update now" -
-never on its own. The repository is public, so checking needs no account or
-token; it only ever reads commodity metadata (a commit hash), never a token.
+never on its own. The repository is public, so checking and downloading needs
+no account or token - it only ever reads commodity metadata (a release's
+version and its attached zip) and downloads that zip over HTTPS.
 
-This only works on the machine Buddy was built on, with its own checkout and
-build tools (git, the project's own virtual environment, PyInstaller) still in
-place - it is not a generic auto-updater for a copy of Buddy handed to someone
-else.
+Updates are published as GitHub Releases, each with the built, portable
+Buddy folder attached as a zip (the same kind of zip you'd share with someone
+else) - never source code, and never anything built on the fly here. That
+means applying an update needs no git, no Python toolchain and no build
+tools on the machine it runs on: this works the same way whether it is the
+machine Buddy was first built on, or a copy someone else was handed as a zip.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,17 +27,16 @@ import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
+from buddy import __version__ as CURRENT_VERSION
+
 log = logging.getLogger(__name__)
 
 OWNER = "minhasar"
 REPO = "BuddyBoy"
-BRANCH = "main"
-COMMIT_URL = f"https://api.github.com/repos/{OWNER}/{REPO}/commits/{BRANCH}"
-REPO_URL = f"https://github.com/{OWNER}/{REPO}.git"
-# Where this was first set up. Overridable with the "repo_path" setting.
-DEFAULT_REPO_PATH = Path(r"C:\Claude\Buddy")
+RELEASES_URL = f"https://api.github.com/repos/{OWNER}/{REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{OWNER}/{REPO}/releases/latest"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-MAX_BYTES = 200_000
+MAX_BYTES = 2_000_000  # for the JSON metadata only; the zip download has no cap
 
 
 class UpdateError(Exception):
@@ -40,20 +44,36 @@ class UpdateError(Exception):
 
 
 @dataclass(frozen=True)
+class Release:
+    version: str  # e.g. "1.0.2"
+    zip_url: str
+    zip_name: str
+    sha256: str | None  # None if the release has no checksum file attached
+
+
+@dataclass(frozen=True)
 class UpdateCheck:
-    local: str  # commit hash running right now
-    remote: str  # latest commit hash on GitHub
+    current: str
+    latest: str
     available: bool
+    release: Release
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """"v1.2.3" or "1.2.3" -> (1, 2, 3), so versions compare numerically."""
+    text = text.strip().lstrip("vV")
+    parts = re.findall(r"\d+", text.split("-")[0])
+    return tuple(int(p) for p in parts) or (0,)
 
 
 def _get(url: str) -> bytes:
-    """A GitHub API request. Blocking: call off the UI thread."""
+    """Blocking: call off the UI thread."""
     import pythoncom
     import win32com.client
 
     try:
         request = win32com.client.Dispatch("WinHttp.WinHttpRequest.5.1")
-        request.SetTimeouts(8000, 8000, 8000, 12000)
+        request.SetTimeouts(8000, 8000, 8000, 15000)
         request.Open("GET", url, False)
         request.SetRequestHeader("User-Agent", "BuddyDesktopPet/1.0")
         request.SetRequestHeader("Accept", "application/vnd.github+json")
@@ -62,7 +82,7 @@ def _get(url: str) -> bytes:
     except pythoncom.com_error:
         raise UpdateError("I couldn't reach GitHub over the internet.") from None
     if status == 404:
-        raise UpdateError("That GitHub repository doesn't seem to exist (or isn't public).")
+        raise UpdateError("No published release was found on GitHub.")
     if status >= 400:
         raise UpdateError(f"GitHub answered with error {status}.")
     if len(body) > MAX_BYTES:
@@ -70,62 +90,68 @@ def _get(url: str) -> bytes:
     return body
 
 
-def repo_root(setting: str) -> Path:
-    return Path(setting).expanduser() if setting else DEFAULT_REPO_PATH
+def latest_release() -> Release:
+    """Raises UpdateError if there is no usable release."""
+    data = json.loads(_get(RELEASES_URL))
+    version = str(data.get("tag_name") or "").strip()
+    if not version:
+        raise UpdateError("The latest release on GitHub has no version tag.")
+    assets = data.get("assets") or []
+    zip_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".zip")), None)
+    if zip_asset is None:
+        raise UpdateError(f"Release {version} on GitHub has no downloadable file attached.")
+    zip_name = str(zip_asset["name"])
+    sha256 = None
+    checksum_asset = next(
+        (a for a in assets if str(a.get("name", "")).lower() == f"{zip_name.lower()}.sha256"), None)
+    if checksum_asset is not None:
+        try:
+            sha256 = _get(checksum_asset["browser_download_url"]).decode("ascii").split()[0].lower()
+        except (UpdateError, UnicodeDecodeError, IndexError):
+            log.warning("Could not read the checksum for %s; skipping verification", zip_name)
+    return Release(version, zip_asset["browser_download_url"], zip_name, sha256)
 
 
-def is_checkout(path: Path) -> bool:
-    return (path / ".git").is_dir() and (path / "build.ps1").is_file()
+def check() -> UpdateCheck:
+    """Raises UpdateError if the check itself fails."""
+    release = latest_release()
+    available = parse_version(release.version) > parse_version(CURRENT_VERSION)
+    return UpdateCheck(CURRENT_VERSION, release.version, available, release)
 
 
-def run_git(path: Path, *args: str) -> str:
-    """Raises UpdateError with git's own message on failure."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(path), *args], capture_output=True, text=True,
-            timeout=30, creationflags=NO_WINDOW)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise UpdateError(f"Could not run git: {exc}") from None
-    if result.returncode != 0:
-        raise UpdateError((result.stderr or result.stdout or "git failed").strip()[:300])
-    return result.stdout.strip()
+def install_dir() -> Path:
+    """The folder holding the running Buddy.exe.
+
+    Raises UpdateError when there is no built exe to replace - running from
+    source (a plain `python buddy.pyw`, as during development) has nothing
+    for this to swap, so applying an update isn't meaningful there.
+    """
+    if not getattr(sys, "frozen", False):
+        raise UpdateError(
+            "This is running from source, not a built copy, so there's nothing "
+            "for an update to replace. Pull the latest code yourself instead.")
+    return Path(sys.executable).resolve().parent
 
 
-def local_commit(path: Path) -> str:
-    return run_git(path, "rev-parse", "HEAD")
-
-
-def remote_commit() -> str:
-    data = json.loads(_get(COMMIT_URL))
-    sha = data.get("sha")
-    if not sha:
-        raise UpdateError("GitHub's reply didn't include a commit.")
-    return sha
-
-
-def check(path: Path) -> UpdateCheck:
-    """Raises UpdateError if this isn't a git checkout, or the check fails."""
-    if not is_checkout(path):
-        raise UpdateError(f"{path} doesn't look like Buddy's project folder.")
-    local = local_commit(path)
-    remote = remote_commit()
-    return UpdateCheck(local, remote, local != remote)
-
-
-# -- applying an update: pull, rebuild, relaunch -------------------------------------
+# -- applying an update: download, verify, swap, relaunch ----------------------------
 
 SCRIPT = textwrap.dedent(r"""
-    # Written by Buddy to update itself. Waits for Buddy to close, pulls the
-    # latest code, rebuilds, and starts the new version. Logs to update.log.
-    # The previous build is kept as a backup until the new one is confirmed
-    # to work, and Buddy is relaunched - the old version if anything failed,
-    # the new one otherwise - so a failed update never leaves nothing running.
+    # Written by Buddy to update itself. Waits for Buddy to close, downloads
+    # the latest released version, swaps it in, and starts it. Logs to
+    # update.log. The previous version is kept as a backup until the new one
+    # is confirmed to work, and Buddy is relaunched - the old version if
+    # anything failed, the new one otherwise - so a failed update never
+    # leaves nothing running.
     $ErrorActionPreference = "Stop"
-    $repo = "{repo}"
+    $ProgressPreference = "SilentlyContinue"  # Invoke-WebRequest is slow without this
+    $dist = "{install_dir}"
+    $backup = "$dist.backup"
+    $zipUrl = "{zip_url}"
+    $sha256 = "{sha256}"
     $log = "{log}"
     $pid_to_wait = {pid}
-    $dist = Join-Path $repo "dist\Buddy"
-    $backup = Join-Path $repo "dist\Buddy.backup"
+    $download = Join-Path $env:TEMP "buddy-update-download.zip"
+    $extract = Join-Path $env:TEMP "buddy-update-extract"
 
     function Write-Log($text) {{
         "{{0:u}} {{1}}" -f (Get-Date), $text | Out-File -FilePath $log -Append -Encoding utf8
@@ -138,50 +164,59 @@ SCRIPT = textwrap.dedent(r"""
             while ((Get-Process -Id $pid_to_wait -ErrorAction SilentlyContinue) `
                    -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 300 }}
         }}
-        Set-Location $repo
-        # Native commands (git, and build.ps1's own PyInstaller run) write
-        # routine progress to stderr. Redirecting that through PowerShell's
-        # own streams (*>>, 2>&1) wraps each line in a terminating error, even
-        # on success - so each step runs through cmd.exe instead, which
-        # redirects at the file-descriptor level and never does that.
-        # build.ps1 also runs as its own powershell.exe process: running it
-        # in-process here would share this script's scope, including the
-        # $ErrorActionPreference it sets for itself.
-        cmd /c "git pull --ff-only origin main >> `"$log`" 2>&1"
-        if ($LASTEXITCODE -ne 0) {{ throw "git pull failed" }}
-        Write-Log "pulled the latest code"
+
+        if (Test-Path $download) {{ Remove-Item $download -Force }}
+        if (Test-Path $extract) {{ Remove-Item $extract -Recurse -Force }}
+        Invoke-WebRequest -Uri $zipUrl -OutFile $download -UseBasicParsing
+        Write-Log "downloaded the new version"
+
+        if ($sha256) {{
+            $actual = (Get-FileHash -Path $download -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $sha256.ToLower()) {{
+                throw "the download's checksum did not match (got $actual)"
+            }}
+            Write-Log "checksum verified"
+        }}
+
+        Expand-Archive -Path $download -DestinationPath $extract -Force
+        # The zip holds exactly one top-level folder (however it was named).
+        $newFolder = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
+        if (-not $newFolder) {{ throw "the download didn't contain a folder to install" }}
 
         if (Test-Path $backup) {{ Remove-Item $backup -Recurse -Force }}
-        if (Test-Path $dist) {{ Rename-Item $dist "Buddy.backup" }}
-        cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$repo\build.ps1`" >> `"$log`" 2>&1"
-        $built = ($LASTEXITCODE -eq 0) -and (Test-Path "$dist\Buddy.exe")
+        if (Test-Path $dist) {{ Rename-Item $dist (Split-Path $backup -Leaf) }}
+        Move-Item $newFolder.FullName $dist
+        Write-Log "installed the new version"
+
+        $built = Test-Path "$dist\Buddy.exe"
         if ($built) {{
-            # A successful PyInstaller build is not proof the result actually
-            # runs - a broken module can still get bundled and only fail the
-            # moment the exe starts. Launch it briefly to check.
-            Write-Log "build finished; checking that it actually starts"
+            # A copied-in exe can still be broken (a bad download, a half
+            # written file) - launch it briefly to check before trusting it.
+            Write-Log "checking that it actually starts"
             $probe = Start-Process -FilePath "$dist\Buddy.exe" -PassThru
             Start-Sleep -Seconds 3
             $probe.Refresh()
             if ($probe.HasExited) {{
                 $built = $false
-                Write-Log "the new build crashed on startup (exit code $($probe.ExitCode))"
+                Write-Log "the new version crashed on startup (exit code $($probe.ExitCode))"
             }} else {{
                 Stop-Process -Id $probe.Id -Force
                 Start-Sleep -Seconds 1  # let it fully release before relaunching for real
             }}
         }}
         if (-not $built) {{
-            Write-Log "the rebuild failed; restoring the previous version"
+            Write-Log "the update failed; restoring the previous version"
             if (Test-Path $dist) {{ Remove-Item $dist -Recurse -Force }}
-            if (Test-Path $backup) {{ Rename-Item $backup "Buddy" }}
-            throw "build failed"
+            if (Test-Path $backup) {{ Rename-Item $backup (Split-Path $dist -Leaf) }}
+            throw "update failed"
         }}
         Remove-Item $backup -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Log "rebuilt successfully"
+        Write-Log "update complete"
     }} catch {{
         Write-Log "FAILED: $_"
     }} finally {{
+        Remove-Item $download -Force -ErrorAction SilentlyContinue
+        Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path "$dist\Buddy.exe") {{
             Start-Process -FilePath "$dist\Buddy.exe"
             Write-Log "relaunched Buddy"
@@ -196,11 +231,16 @@ def update_log_path(work_dir: Path) -> Path:
     return work_dir / "update.log"
 
 
-def start_update(path: Path, work_dir: Path, current_pid: int | None) -> None:
+def start_update(release: Release, work_dir: Path, current_pid: int | None) -> None:
     """Launches a detached helper and returns immediately. The caller should
-    quit right after this, so the helper can replace the running exe."""
-    script = SCRIPT.format(repo=str(path), log=str(update_log_path(work_dir)),
-                           pid=current_pid or 0)
+    quit right after this, so the helper can replace the running files.
+
+    Raises UpdateError if there is nothing here for an update to replace.
+    """
+    target = install_dir()
+    script = SCRIPT.format(
+        install_dir=str(target), zip_url=release.zip_url, sha256=release.sha256 or "",
+        log=str(update_log_path(work_dir)), pid=current_pid or 0)
     handle, script_path = tempfile.mkstemp(suffix=".ps1", prefix="buddy-update-")
     os.close(handle)
     Path(script_path).write_text(script, encoding="utf-8")
@@ -209,3 +249,12 @@ def start_update(path: Path, work_dir: Path, current_pid: int | None) -> None:
         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         | NO_WINDOW,
         close_fds=True)
+
+
+def sha256_of(path: Path) -> str:
+    """Used when preparing a release: the checksum to publish alongside the zip."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()

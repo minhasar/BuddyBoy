@@ -1150,10 +1150,7 @@ class BuddyController(QObject):
     def open_about(self) -> None:
         AboutDialog(None).exec()
 
-    # -- checking GitHub for a newer version -----------------------------------------
-
-    def _repo_path(self) -> Path:
-        return updater.repo_root(self.settings["repo_path"])
+    # -- checking GitHub for a newer released version ----------------------------------
 
     def _update_menu_label(self) -> str:
         return {
@@ -1174,11 +1171,10 @@ class BuddyController(QObject):
                 self.say("Demo mode: updates are only checked for real.")
             return
         self._update_state = "checking"
-        path = self._repo_path()
 
         def work():
             try:
-                result, problem = updater.check(path), ""
+                result, problem = updater.check(), ""
             except updater.UpdateError as exc:
                 result, problem = None, str(exc)
             except Exception:
@@ -1196,8 +1192,8 @@ class BuddyController(QObject):
         self._update_info = result
         if result.available:
             self._update_state = "available"
-            self.say(f"An update is ready ({result.remote[:7]}). Right-click me and choose "
-                    "\"Update available\" to install it.", seconds=12)
+            self.say(f"An update is ready (version {result.latest}). Right-click me and "
+                    "choose \"Update available\" to install it.", seconds=12)
         else:
             self._update_state = "idle"
             self.say("I'm already running the latest version!", seconds=5)
@@ -1206,7 +1202,7 @@ class BuddyController(QObject):
         if self._update_state != "available" or self._update_info is None:
             return
         box = QMessageBox(QMessageBox.Question, "Update Buddy?",
-                          "Pull the latest changes, rebuild and restart Buddy now?")
+                          f"Download and install version {self._update_info.latest} now?")
         box.setInformativeText("Buddy will close for a minute while this happens, then "
                               "reopen on its own.")
         box.setWindowIcon(QIcon(character.head_icon()))
@@ -1221,8 +1217,8 @@ class BuddyController(QObject):
         self._update_state = "applying"
         self.say("Updating... see you in a minute!", seconds=8)
         try:
-            updater.start_update(self._repo_path(), self.work_dir, os.getpid())
-        except OSError as exc:
+            updater.start_update(self._update_info.release, self.work_dir, os.getpid())
+        except (OSError, updater.UpdateError) as exc:
             self._update_state = "available"
             self.say(f"Couldn't start the update: {exc}")
             return

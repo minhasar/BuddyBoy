@@ -68,7 +68,6 @@ DEFAULT_SETTINGS: dict = {
     "weather_city": "",  # empty means no weather and no internet use for it
     "skin": "classic",  # a key from buddy.ui.character.SKINS
     "topper": "sprout",  # a key from buddy.ui.character.TOPPERS
-    "repo_path": "",  # empty means buddy.updater.DEFAULT_REPO_PATH
 }
 
 DEFAULT_STATE: dict = {
