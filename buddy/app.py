@@ -16,7 +16,8 @@ from PySide6.QtCore import QObject, QPoint, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon, QImage
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from buddy import config, mood as moods, phrases, screenshots, updater, weather
+from buddy import (config, mood as moods, phrases, reminders as reminders_module, screenshots,
+                   seasons, updater, weather)
 from buddy.alerts import Alert, AlertManager
 from buddy.conditions import CRITICAL, Condition, Evaluator
 from buddy.demo_data import (DEMO_CHORES, DEMO_CULPRITS, DEMO_HOBBIES, DEMO_NUDGES,
@@ -36,6 +37,7 @@ from buddy.ui.about import AboutDialog
 from buddy.ui.bubble import Bubble
 from buddy.ui.dashboard import Dashboard, build_rows
 from buddy.ui.pet_window import PetWindow
+from buddy.ui.reminder_dialog import ReminderDialog
 from buddy.ui.settings_dialog import SettingsDialog
 from buddy.ui.summary import SummaryPopup
 from buddy.winutil import actions, autostart, fullscreen, instance
@@ -52,6 +54,8 @@ WEATHER_REFRESH = 3 * 3600  # fetch again after this long
 WEATHER_RETRY = 30 * 60  # ... or this long after a failure
 WEATHER_STALE = 6 * 3600  # too old to pass on
 WEATHER_REPEAT = 3600  # mention it at most this often unasked
+TICKLE_CLICKS = 5  # this many clicks within TICKLE_WINDOW earns a little dance
+TICKLE_WINDOW = 4.0
 HOBBY_MENU = [
     ("paint", "Paint a picture"), ("weather", "Weather and news"), ("read", "Read a book"),
     ("dance", "Dance"), ("ball", "Juggle"), ("exercise", "Exercise"), ("tea", "Have tea"),
@@ -98,7 +102,9 @@ class BuddyController(QObject):
         self._painting: str | None = None  # title of the picture on the easel
         self._asked_hobby: str | None = None  # chosen from the menu: always narrated
         self._pets: list[float] = []
+        self._clicks: list[float] = []
         self._last_pet_line = self._last_pet_sound = 0.0
+        self._time_bucket = phrases.time_of_day(datetime.now().hour)
         self.find_culprit = processes.find
 
         if demo:
@@ -160,6 +166,7 @@ class BuddyController(QObject):
         self._mood_timer = self._timer(1000, self.refresh_look)
         self._dnd_timer = self._timer(2000, self._check_surroundings)
         self._chores_timer = self._timer(30_000, self._chores)
+        self._reminder_timer = self._timer(15_000, self._check_reminders)
 
         if demo:
             from buddy.demo import DemoSource
@@ -195,6 +202,7 @@ class BuddyController(QObject):
         if self.state["visible"]:
             self.pet.show()
         self.monitor.start()
+        self._check_reminders()  # catch up on anything due while Buddy was closed
 
     def shutdown(self) -> None:
         self.monitor.stop()
@@ -202,10 +210,17 @@ class BuddyController(QObject):
         self.store.save()
         self.tray.hide()
 
+    def _effective_skin(self) -> str:
+        """The settings "skin", unless the seasons are put in charge of it."""
+        if self.settings["seasonal_skin"]:
+            return seasons.seasonal_skin(datetime.now().month)
+        return self.settings["skin"]
+
     def _apply_settings(self) -> None:
         s = self.settings
         self.pet.configure(s["scale"], s["walk"], s["drop_to_floor"],
-                           s["watch_pointer"], s["watch_distance_cm"], s["skin"], s["topper"])
+                           s["watch_pointer"], s["watch_distance_cm"],
+                           self._effective_skin(), s["topper"])
         self.sound.muted = not s["sound"]
 
     # -- monitoring -------------------------------------------------------------
@@ -252,6 +267,18 @@ class BuddyController(QObject):
             quiet_start = not (self.conditions or self.dnd or hidden or self.bubble.isVisible())
             if quiet_start and self.settings["chattiness"] != "quiet":
                 self.say(phrases.greeting(datetime.now().hour), seconds=7)
+        elif not self.demo:
+            self._announce_time_of_day(hidden)
+
+    def _announce_time_of_day(self, hidden: bool) -> None:
+        """A fresh greeting as the day moves from morning to night, and on."""
+        bucket = phrases.time_of_day(datetime.now().hour)
+        if bucket == self._time_bucket:
+            return
+        self._time_bucket = bucket
+        quiet = self.conditions or self.dnd or hidden or self.bubble.isVisible()
+        if not quiet and self.settings["chattiness"] != "quiet":
+            self.say(phrases.greeting(datetime.now().hour), seconds=7)
 
     def refresh_look(self) -> None:
         now = time.time()
@@ -261,8 +288,12 @@ class BuddyController(QObject):
             streak_days=self.state["streak_days"],
             urgent=self.alerts.urgent_keys(),
             quiet=self.alerts.quiet_keys(now),
-            activity=activity)
+            activity=activity, hour=datetime.now().hour)
         self.pet.set_look(self.look)
+        skin = self._effective_skin()
+        if skin != self.pet.skin:
+            self.pet.skin = skin
+            self.pet.update()
         if activity.finished == "paint":
             self._finish_painting()
         elif self._painting and activity.hobby != "paint" \
@@ -279,7 +310,7 @@ class BuddyController(QObject):
             tip += f"\nCPU {self.snapshot.cpu:.0f}%  RAM {self.snapshot.ram or 0:.0f}%"
         if tip != self.tray.toolTip():
             self.tray.setToolTip(tip)
-        key = (self.look.mood, self.look.tint, self.settings["skin"], self.settings["topper"])
+        key = (self.look.mood, self.look.tint, skin, self.settings["topper"])
         if key != self._tray_look:
             self._tray_look = key
             mood, tint, skin, topper = key
@@ -1042,16 +1073,15 @@ class BuddyController(QObject):
             visible = self.pet.isVisible()
             add("Hide Buddy" if visible else "Show Buddy", self.toggle_visible)
             menu.addSeparator()
-        else:
-            add("Pet Buddy", self.pet_buddy)
-            menu.addSeparator()
-        has_battery = self.snapshot is None or self.snapshot.battery is not None
         play = menu.addMenu("Activities")
         for hobby, label in HOBBY_MENU:
             play.addAction(label, lambda h=hobby: self.do_hobby(h))
         play.addSeparator()
         play.addAction("Open Buddy's paintings", self.open_paintings)
         skin_menu = menu.addMenu("Skin")
+        if self.settings["seasonal_skin"]:
+            skin_menu.setEnabled(False)
+            skin_menu.setTitle("Skin (follows the seasons)")
         for key, (label, _colors) in character.SKINS.items():
             skin_action = skin_menu.addAction(label)
             skin_action.setCheckable(True)
@@ -1065,18 +1095,14 @@ class BuddyController(QObject):
             topper_action.triggered.connect(lambda _=False, k=key: self.set_topper(k))
         add("Take a screenshot", self.take_screenshot, enabled=not self._shooting)
         add("Empty Recycle Bin…", self.empty_recycle_bin, enabled=not self._emptying)
-        add("Open Storage settings", lambda: self.run_action("storage"))
-        add("Open Task Manager", lambda: self.run_action("taskmgr"))
-        add("Show battery report", lambda: self.run_action("battery"), enabled=has_battery)
         menu.addSeparator()
         snooze = menu.addMenu("Snooze alerts")
         snooze.addAction("For 1 hour", lambda: self.snooze("all", "hour"))
         snooze.addAction("For the rest of today", lambda: self.snooze("all", "today"))
         resume = snooze.addAction("Resume alerts", self.resume_alerts)
         resume.setEnabled(bool(self.state["snoozes"]))
-        add("Do Not Disturb", self.toggle_dnd, checked=self.state["dnd_manual"])
         add("Mute sounds", self.toggle_mute, checked=not self.settings["sound"])
-        add("Today's summary", self.show_summary)
+        add("Remind me to…", self.open_reminders)
         menu.addSeparator()
         add("Settings…", self.open_settings)
         add("About Buddy", self.open_about)
@@ -1115,13 +1141,6 @@ class BuddyController(QObject):
             self._hide_windows()
         self.store.save()
 
-    def toggle_dnd(self) -> None:
-        self.state["dnd_manual"] = not self.state["dnd_manual"]
-        self.store.save()
-        if self.state["dnd_manual"]:
-            self.bubble.hide()
-        self._check_surroundings()
-
     def toggle_mute(self) -> None:
         self.settings["sound"] = not self.settings["sound"]
         self.sound.muted = not self.settings["sound"]
@@ -1149,6 +1168,44 @@ class BuddyController(QObject):
 
     def open_about(self) -> None:
         AboutDialog(None).exec()
+
+    # -- "remind me to..." ---------------------------------------------------------
+
+    def add_reminder(self, text: str, when: float) -> list[dict]:
+        self.state["reminders"] = reminders_module.add(self.state["reminders"], text, when)
+        self.store.save()
+        return self.state["reminders"]
+
+    def remove_reminder(self, reminder_id: str) -> list[dict]:
+        self.state["reminders"] = reminders_module.remove(self.state["reminders"], reminder_id)
+        self.store.save()
+        return self.state["reminders"]
+
+    def open_reminders(self) -> None:
+        dialog = ReminderDialog(self.state["reminders"], self.add_reminder,
+                                self.remove_reminder, None)
+        dialog.exec()
+
+    def _check_reminders(self) -> None:
+        now = time.time()
+        due = reminders_module.due(self.state["reminders"], now)
+        if not due:
+            return
+        due_ids = {r["id"] for r in due}
+        self.state["reminders"] = [r for r in self.state["reminders"] if r["id"] not in due_ids]
+        self.store.save()
+        for reminder in due:
+            self._announce_reminder(reminder)
+
+    def _announce_reminder(self, reminder: dict) -> None:
+        now = time.time()
+        self.routine.poke(now)
+        self.engine.interrupt()
+        self.engine.act(Look(moods.HAPPY, "happy_jump"), now, 6)
+        self.refresh_look()
+        self.say(f"Reminder: {reminder['text']}", seconds=12)
+        if self.pet.isVisible() and not self.dnd:
+            self.sound.play("summary")
 
     # -- checking GitHub for a newer released version ----------------------------------
 
@@ -1287,6 +1344,16 @@ class BuddyController(QObject):
         score = wellness_score(self.snapshot, self.conditions)
         if not self.conditions:
             self._lookup = None
+            now = time.time()
+            self._clicks = [t for t in self._clicks if now - t < TICKLE_WINDOW] + [now]
+            if not was_asleep and len(self._clicks) >= TICKLE_CLICKS:
+                self._clicks = []
+                self.engine.act(Look(moods.HAPPY, "dance"), now, 3)
+                self.refresh_look()
+                self.bubble.show_message(phrases.tickle_line(), seconds=4)
+                self._place_bubble()
+                self.sound.play("pet")
+                return
             line = phrases.wake_line() if was_asleep else \
                 phrases.status_line(score, [], self.state["streak_days"])
             self.bubble.show_message(line, seconds=6)
@@ -1348,14 +1415,13 @@ class BuddyController(QObject):
             window.hide()
 
     def _check_surroundings(self) -> None:
-        busy = bool(self.state["dnd_manual"])
         full_screen = False
         if self.settings["auto_dnd"]:
             try:
                 full_screen = fullscreen.is_busy()
             except OSError:
                 log.exception("Full-screen check failed")
-        busy = busy or full_screen
+        busy = full_screen
         if busy == self.dnd and full_screen == self._full_screen:
             return
         self.dnd = busy

@@ -236,6 +236,11 @@ takes effect immediately, including the tray icon. A health warning (overheating
 low battery, and so on) always shows its own colour regardless of skin, so a
 problem looks the same no matter which one you've picked.
 
+Tick **Settings > Behaviour > Change skin automatically with the seasons** to
+let Buddy pick the skin instead: Ocean in winter, Classic in spring, Sunset in
+summer, Honey in autumn. This replaces your manual choice while it's on (the
+skin picker greys out), and switches again on its own as the seasons turn.
+
 ### Toppers
 
 Right-click Buddy and choose **Topper** (or **Settings > Behaviour > Buddy's
@@ -249,6 +254,15 @@ would be a much bigger project - every one of Buddy's ~50 animations has
 hand/foot positions tuned to the current round body, so a new silhouette means
 re-tuning most of them. Toppers and skins are the quick way to personalise
 Buddy without that.
+
+### Remind me to...
+
+Right-click Buddy and choose **Remind me to…** to open a small window where
+you can type a task and pick a date and time. Buddy keeps the list (saved
+with everything else under your `.buddy` folder) and, when the time comes,
+pops up with "Reminder: ..." even if you've since closed the window - you
+only see it as a tray notification if Buddy is hidden or Do Not Disturb is
+on. Remove a reminder any time from the same window before it's due.
 
 ### Watching the pointer
 

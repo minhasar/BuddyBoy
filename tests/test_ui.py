@@ -22,6 +22,7 @@ from buddy.models import (GB, Battery, Culprit, DeviceProblem, MediaUse,  # noqa
                           RecycleBin, Volume)
 from buddy.mood import ANIMATIONS, MOODS, Look  # noqa: E402
 from buddy.ui import character  # noqa: E402
+from buddy.ui.reminder_dialog import ReminderDialog  # noqa: E402
 from buddy.ui.settings_dialog import SettingsDialog  # noqa: E402
 
 
@@ -57,6 +58,9 @@ def controller(qapp, emptied):
     yield build
     for c in made:
         c.monitor.stop()
+        for timer in (c._mood_timer, c._dnd_timer, c._chores_timer, c._reminder_timer,
+                     c._hover_timer, c._held_timer):
+            timer.stop()
         for window in (c.pet, c.bubble, c.dashboard, c.summary_popup, c.tray):
             window.hide()
 
@@ -156,9 +160,11 @@ def test_menus_dashboard_and_summary(controller):
     c.on_snapshot(scene_snapshot(4, 1.0))
     c._fill_menu(c.tray_menu, tray=True)
     labels = [a.text() for a in c.tray_menu.actions()]
-    for wanted in ("Hide Buddy", "Settings…", "Quit", "Empty Recycle Bin…",
-                   "Open Storage settings", "Open Task Manager", "Show battery report"):
+    for wanted in ("Hide Buddy", "Settings…", "Quit", "Empty Recycle Bin…"):
         assert wanted in labels
+    for unwanted in ("Open Storage settings", "Open Task Manager", "Show battery report",
+                     "Today's summary", "Pet Buddy", "Do Not Disturb"):
+        assert unwanted not in labels
     c._show_dashboard()
     assert c.dashboard.isVisible() and c.dashboard.height() > 200
     c.show_summary()
@@ -504,6 +510,122 @@ def test_clicking_a_sleeping_buddy_wakes_them(controller, snap):
     c._pet_clicked()
     assert c.look.animation == "stretch"
     assert c.bubble.text.text() in phrases.WAKE_LINES
+
+
+def test_clicking_rapidly_earns_a_little_dance(controller, snap):
+    c = controller()
+    c.on_snapshot(snap(1.0))
+    for _ in range(app_module.TICKLE_CLICKS - 1):
+        c._pet_clicked()
+    assert c.bubble.text.text() not in phrases.TICKLE_LINES
+    c._pet_clicked()
+    assert c.bubble.text.text() in phrases.TICKLE_LINES
+    assert c.look.animation == "dance"
+
+
+def test_time_of_day_greeting_repeats_through_the_day(controller, snap, monkeypatch):
+    c = controller()
+    c.settings["chattiness"] = "chatty"
+    c.on_snapshot(snap(1.0))
+    c._greeted = True  # the startup greeting, if any, already happened
+    c._time_bucket = "afternoon"
+    c.bubble.hide()
+
+    from datetime import datetime as real_datetime
+
+    class FakeClock:
+        @staticmethod
+        def now():
+            return real_datetime(2024, 1, 1, 23, 0)
+
+    monkeypatch.setattr(app_module, "datetime", FakeClock)
+    c.on_snapshot(snap(2.0))
+    assert c._time_bucket == "night"
+    assert c.bubble.text.text() in phrases.GREETINGS["night"]
+
+
+def test_seasonal_skin_overrides_the_chosen_one(controller, monkeypatch):
+    c = controller()
+    c.settings["skin"] = "classic"
+    c.settings["seasonal_skin"] = True
+
+    from datetime import datetime as real_datetime
+
+    class FakeClock:
+        @staticmethod
+        def now():
+            return real_datetime(2024, 1, 15)  # January: winter
+
+    monkeypatch.setattr(app_module, "datetime", FakeClock)
+    c.refresh_look()
+    assert c.pet.skin == "ocean"
+
+
+def test_seasonal_skin_disables_the_skin_menu(controller):
+    c = controller()
+    c.settings["seasonal_skin"] = True
+    c._fill_menu(c.tray_menu, tray=True)
+    skin_menu = next(m for m in c.tray_menu.findChildren(type(c.tray_menu))
+                     if m.title() == "Skin (follows the seasons)")
+    assert not skin_menu.isEnabled()
+
+
+def test_seasonal_skin_off_keeps_the_chosen_one(controller, monkeypatch):
+    c = controller()
+    c.settings["skin"] = "berry"
+    c.settings["seasonal_skin"] = False
+    c.refresh_look()
+    assert c.pet.skin == "berry"
+
+
+def test_seasonal_skin_checkbox_disables_manual_skin_choice(qapp, settings):
+    dialog = SettingsDialog(settings, False, None)
+    assert dialog.skin_choice.isEnabled()
+    dialog.seasonal_skin.setChecked(True)
+    assert not dialog.skin_choice.isEnabled()
+    assert dialog.values()["seasonal_skin"] is True
+    dialog.seasonal_skin.setChecked(False)
+    assert dialog.skin_choice.isEnabled()
+
+
+def test_add_and_remove_reminder_round_trip(controller):
+    c = controller()
+    items = c.add_reminder("water the sprout", time.time() + 3600)
+    assert items[0]["text"] == "water the sprout"
+    assert c.state["reminders"] == items
+    items = c.remove_reminder(items[0]["id"])
+    assert items == [] and c.state["reminders"] == []
+
+
+def test_due_reminder_is_announced_and_cleared(controller):
+    c = controller()
+    c.add_reminder("stretch", time.time() - 1)
+    c._check_reminders()
+    assert c.state["reminders"] == []
+    assert "stretch" in c.bubble.text.text()
+    assert c.look.animation == "happy_jump"
+
+
+def test_future_reminder_is_left_alone(controller):
+    c = controller()
+    c.add_reminder("later", time.time() + 3600)
+    c._check_reminders()
+    assert len(c.state["reminders"]) == 1
+
+
+def test_reminder_dialog_add_and_remove(qapp, controller):
+    c = controller()
+    dialog = ReminderDialog(c.state["reminders"], c.add_reminder, c.remove_reminder, None)
+    dialog.task.setText("buy milk")
+    dialog._add()
+    assert c.state["reminders"][0]["text"] == "buy milk"
+    assert dialog.list.count() == 1
+    dialog._remove(c.state["reminders"][0]["id"])
+    assert c.state["reminders"] == []
+    assert dialog.list.count() == 1  # the "nothing yet" placeholder row
+    dialog.close()
+    dialog.deleteLater()
+    QApplication.processEvents()
 
 
 def test_personality_settings_round_trip(qapp, settings):

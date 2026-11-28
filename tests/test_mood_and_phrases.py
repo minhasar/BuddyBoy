@@ -1,7 +1,7 @@
 from buddy import mood, phrases
 from buddy.conditions import CRITICAL, PRIORITY, WARNING, Condition, Evaluator
 from buddy.demo_data import SCENES, scene_snapshot
-from buddy.models import GB, RecycleBin
+from buddy.models import GB, Drive, RecycleBin
 
 VALUES = {"percent": 50, "drive": "C:", "free": "4.0 GB", "size": "6.2 GB", "items": 9,
           "degrees": 85, "days": 9, "by_size": True, "others": "", "name": "Audio",
@@ -28,6 +28,16 @@ def test_idle_user_makes_buddy_sleep(snap):
 
 def test_week_of_health_is_proud(snap):
     assert decide([], snap(), now=1.0, streak_days=7).mood == mood.PROUD
+
+
+def test_night_idle_yawns_now_and_then(snap):
+    busy = snap(cpu=99.0, ram=89.0, drives=(Drive("C:", 500 * GB, 50 * GB),))
+    score = mood.wellness_score(busy, [])
+    assert 70 <= score < 88  # sanity: the plain "content" band, not happy
+    assert decide([], busy, now=123.0, hour=2).animation == "yawn"
+    assert decide([], busy, now=123.0, hour=14).animation == "idle"  # daytime: no yawn
+    assert decide([], busy, now=100.0, hour=2).animation == "idle"  # outside the window
+    assert decide([], busy, now=123.0).animation == "idle"  # no hour given: unchanged
 
 
 def test_signature_reactions(snap):

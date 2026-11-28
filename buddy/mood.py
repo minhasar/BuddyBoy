@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from buddy.conditions import CRITICAL, WARNING, Condition, sort_conditions
 from buddy.models import GB, Snapshot
+from buddy.phrases import time_of_day
 from buddy.routine import CHORES, HOBBIES, Activity
 
 HAPPY = "happy"
@@ -147,8 +148,13 @@ class EmotionEngine:
         urgent: frozenset[str] | set[str] = frozenset(),
         quiet: frozenset[str] | set[str] = frozenset(),
         activity: Activity | None = None,
+        hour: int | None = None,
     ) -> Look:
-        """`urgent` = keys ignored long enough to annoy; `quiet` = snoozed keys."""
+        """`urgent` = keys ignored long enough to annoy; `quiet` = snoozed keys.
+
+        `hour` (0-23), when given, lets a calm, healthy Buddy look a little
+        sleepier late at night - purely cosmetic, never a reason to sleep.
+        """
         ordered = sort_conditions(conditions)
         # Snoozed problems still show, but never ahead of ones the user has not hushed.
         ordered.sort(key=lambda c: c.key in quiet)
@@ -163,7 +169,7 @@ class EmotionEngine:
             return Look(RELIEVED, "happy_jump" if first_half else "relieved")
 
         if worst is None:
-            return self._healthy_look(snap, now, streak_days, activity)
+            return self._healthy_look(snap, now, streak_days, activity, hour)
 
         animation, prop, tint = SIGNATURES[worst.kind]
         hushed = worst.key in quiet
@@ -189,7 +195,7 @@ class EmotionEngine:
 
         return Look(mood, animation, prop, tint, worst.key)
 
-    def _healthy_look(self, snap, now, streak_days, activity) -> Look:
+    def _healthy_look(self, snap, now, streak_days, activity, hour=None) -> Look:
         if snap is None:
             return Look(CONTENT, "idle")
         if snap.idle >= IDLE_SLEEP_SECONDS:
@@ -211,5 +217,7 @@ class EmotionEngine:
         if score >= 88:
             return Look(HAPPY, "happy_jump" if now % 45.0 < 2.4 else "idle")
         if score >= 70:
+            if hour is not None and time_of_day(hour) == "night" and now % 30.0 < 5.0:
+                return Look(SLEEPY, "yawn")
             return Look(CONTENT, "idle")
         return Look(UNEASY, "idle")

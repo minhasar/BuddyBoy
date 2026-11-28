@@ -177,6 +177,10 @@ CHORE_LINES = {
 WAKE_LINES = ["Huh? I'm up, I'm up!", "*yawn* Did you need me?",
               "I was only resting my eyes!"]
 
+# A little dance, earned by clicking Buddy several times in quick succession.
+TICKLE_LINES = ["Okay okay, I'll dance for you!", "Tap tap tap... fine, showtime!",
+                "You found my dance button!"]
+
 DROP_LINES = {
     "small": ["Wheee!", "Nice landing!", "Again, again!"],
     "medium": ["Oof! Wobbly landing.", "Whoa, my knees!", "I meant to do that."],
@@ -283,6 +287,10 @@ def chore_line(chore: str, values: dict, rng=random) -> str:
 
 def wake_line(rng=random) -> str:
     return rng.choice(WAKE_LINES)
+
+
+def tickle_line(rng=random) -> str:
+    return rng.choice(TICKLE_LINES)
 
 
 def drop_line(kind: str, rng=random) -> str:

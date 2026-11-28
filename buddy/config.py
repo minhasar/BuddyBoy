@@ -68,18 +68,19 @@ DEFAULT_SETTINGS: dict = {
     "weather_city": "",  # empty means no weather and no internet use for it
     "skin": "classic",  # a key from buddy.ui.character.SKINS
     "topper": "sprout",  # a key from buddy.ui.character.TOPPERS
+    "seasonal_skin": False,  # overrides "skin" with buddy.seasons.seasonal_skin
 }
 
 DEFAULT_STATE: dict = {
     "position_x": None,
     "visible": True,
-    "dnd_manual": False,
     "snoozes": {},
     "today": {"date": "", "warnings": {}, "observed_seconds": 0},
     "streak_days": 0,
     "summary_shown_date": "",
     "paintings": {"date": "", "count": 0},
     "battery_care": {"since": 0, "last_seen": 0, "unplugged_since": 0, "last_nudge": 0},
+    "reminders": [],  # [{"id", "text", "when"}, ...] - see buddy.reminders
 }
 
 

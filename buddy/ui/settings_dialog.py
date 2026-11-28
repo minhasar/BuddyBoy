@@ -191,6 +191,10 @@ class SettingsDialog(QDialog):
         for key, (label, _draw) in character.TOPPERS.items():
             self.topper_choice.addItem(label, key)
         form.addRow("Buddy's topper", self.topper_choice)
+        self.seasonal_skin = self.checks["seasonal_skin"] = QCheckBox(
+            "Change skin automatically with the seasons")
+        self.seasonal_skin.toggled.connect(lambda on: self.skin_choice.setEnabled(not on))
+        form.addRow(self.seasonal_skin)
         self.poll = self._spin(5, 10, " s")
         form.addRow("Check CPU, RAM and battery every", self.poll)
         self.slow = self._spin(1, 30, " min")
@@ -263,6 +267,7 @@ class SettingsDialog(QDialog):
             spin.setValue(settings["thresholds"][key][level])
         for key, box in self.checks.items():
             box.setChecked(settings[key])
+        self.skin_choice.setEnabled(not settings["seasonal_skin"])
         hour, _, minute = str(settings["daily_summary_time"]).partition(":")
         time = QTime(int(hour or 18), int(minute or 0))
         self.summary_time.setTime(time if time.isValid() else QTime(18, 0))
