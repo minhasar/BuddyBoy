@@ -1,0 +1,160 @@
+"""Checking GitHub for a newer version of Buddy, and applying it.
+
+Only ever runs because the user clicked "Check for updates" or "Update now" -
+never on its own. The repository is public, so checking needs no account or
+token; it only ever reads commodity metadata (a commit hash), never a token.
+
+This only works on the machine Buddy was built on, with its own checkout and
+build tools (git, the project's own virtual environment, PyInstaller) still in
+place - it is not a generic auto-updater for a copy of Buddy handed to someone
+else.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+from dataclasses import dataclass
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+OWNER = "minhasar"
+REPO = "BuddyBoy"
+BRANCH = "main"
+COMMIT_URL = f"https://api.github.com/repos/{OWNER}/{REPO}/commits/{BRANCH}"
+REPO_URL = f"https://github.com/{OWNER}/{REPO}.git"
+# Where this was first set up. Overridable with the "repo_path" setting.
+DEFAULT_REPO_PATH = Path(r"C:\Claude\Buddy")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MAX_BYTES = 200_000
+
+
+class UpdateError(Exception):
+    """The message is meant to be shown to the user."""
+
+
+@dataclass(frozen=True)
+class UpdateCheck:
+    local: str  # commit hash running right now
+    remote: str  # latest commit hash on GitHub
+    available: bool
+
+
+def _get(url: str) -> bytes:
+    """A GitHub API request. Blocking: call off the UI thread."""
+    import pythoncom
+    import win32com.client
+
+    try:
+        request = win32com.client.Dispatch("WinHttp.WinHttpRequest.5.1")
+        request.SetTimeouts(8000, 8000, 8000, 12000)
+        request.Open("GET", url, False)
+        request.SetRequestHeader("User-Agent", "BuddyDesktopPet/1.0")
+        request.SetRequestHeader("Accept", "application/vnd.github+json")
+        request.Send()
+        status, body = request.Status, bytes(request.ResponseBody)
+    except pythoncom.com_error:
+        raise UpdateError("I couldn't reach GitHub over the internet.") from None
+    if status == 404:
+        raise UpdateError("That GitHub repository doesn't seem to exist (or isn't public).")
+    if status >= 400:
+        raise UpdateError(f"GitHub answered with error {status}.")
+    if len(body) > MAX_BYTES:
+        raise UpdateError("GitHub's reply was far too large, so I ignored it.")
+    return body
+
+
+def repo_root(setting: str) -> Path:
+    return Path(setting).expanduser() if setting else DEFAULT_REPO_PATH
+
+
+def is_checkout(path: Path) -> bool:
+    return (path / ".git").is_dir() and (path / "build.ps1").is_file()
+
+
+def run_git(path: Path, *args: str) -> str:
+    """Raises UpdateError with git's own message on failure."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), *args], capture_output=True, text=True,
+            timeout=30, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpdateError(f"Could not run git: {exc}") from None
+    if result.returncode != 0:
+        raise UpdateError((result.stderr or result.stdout or "git failed").strip()[:300])
+    return result.stdout.strip()
+
+
+def local_commit(path: Path) -> str:
+    return run_git(path, "rev-parse", "HEAD")
+
+
+def remote_commit() -> str:
+    data = json.loads(_get(COMMIT_URL))
+    sha = data.get("sha")
+    if not sha:
+        raise UpdateError("GitHub's reply didn't include a commit.")
+    return sha
+
+
+def check(path: Path) -> UpdateCheck:
+    """Raises UpdateError if this isn't a git checkout, or the check fails."""
+    if not is_checkout(path):
+        raise UpdateError(f"{path} doesn't look like Buddy's project folder.")
+    local = local_commit(path)
+    remote = remote_commit()
+    return UpdateCheck(local, remote, local != remote)
+
+
+# -- applying an update: pull, rebuild, relaunch -------------------------------------
+
+SCRIPT = textwrap.dedent(r"""
+    # Written by Buddy to update itself. Waits for Buddy to close, pulls the
+    # latest code, rebuilds, and starts the new version. Logs to update.log.
+    $ErrorActionPreference = "Stop"
+    $repo = "{repo}"
+    $log = "{log}"
+    $pid_to_wait = {pid}
+    "{{0:u}} starting" -f (Get-Date) | Out-File -FilePath $log -Encoding utf8
+    try {{
+        if ($pid_to_wait) {{
+            $deadline = (Get-Date).AddSeconds(20)
+            while ((Get-Process -Id $pid_to_wait -ErrorAction SilentlyContinue) `
+                   -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 300 }}
+        }}
+        Set-Location $repo
+        git pull --ff-only origin main *>> $log
+        if ($LASTEXITCODE -ne 0) {{ throw "git pull failed" }}
+        & "$repo\build.ps1" *>> $log
+        if ($LASTEXITCODE -ne 0) {{ throw "build failed" }}
+        Start-Process -FilePath "$repo\dist\Buddy\Buddy.exe"
+        "{{0:u}} done" -f (Get-Date) | Out-File -FilePath $log -Append -Encoding utf8
+    }} catch {{
+        "{{0:u}} FAILED: $_" -f (Get-Date) | Out-File -FilePath $log -Append -Encoding utf8
+    }}
+    """)
+
+
+def update_log_path(work_dir: Path) -> Path:
+    return work_dir / "update.log"
+
+
+def start_update(path: Path, work_dir: Path, current_pid: int | None) -> None:
+    """Launches a detached helper and returns immediately. The caller should
+    quit right after this, so the helper can replace the running exe."""
+    script = SCRIPT.format(repo=str(path), log=str(update_log_path(work_dir)),
+                           pid=current_pid or 0)
+    handle, script_path = tempfile.mkstemp(suffix=".ps1", prefix="buddy-update-")
+    os.close(handle)
+    Path(script_path).write_text(script, encoding="utf-8")
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        | NO_WINDOW,
+        close_fds=True)

@@ -16,7 +16,7 @@ from PySide6.QtCore import QObject, QPoint, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon, QImage
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from buddy import config, mood as moods, phrases, screenshots, weather
+from buddy import config, mood as moods, phrases, screenshots, updater, weather
 from buddy.alerts import Alert, AlertManager
 from buddy.conditions import CRITICAL, Condition, Evaluator
 from buddy.demo_data import (DEMO_CHORES, DEMO_CULPRITS, DEMO_HOBBIES, DEMO_NUDGES,
@@ -67,6 +67,7 @@ class BuddyController(QObject):
     shot_saved = Signal(bool, str)
     weather_ready = Signal(object, str, bool)  # report or None, problem, asked for
     painting_saved = Signal(bool, str, str)  # ok, path, title
+    update_checked = Signal(object, str)  # UpdateCheck or None, problem (empty if none)
 
     def __init__(self, app: QApplication, demo: bool = False):
         super().__init__()
@@ -83,6 +84,8 @@ class BuddyController(QObject):
         self._emptying = False
         self._greeted = False
         self._settings_dialog: SettingsDialog | None = None
+        self._update_state = "idle"  # "idle", "checking", "available" or "applying"
+        self._update_info: updater.UpdateCheck | None = None
         self._lookup: tuple | None = None  # a bubble waiting to learn the culprit
         self._lookup_count = 0
         self._shooting = False  # a screenshot is being posed for, taken or saved
@@ -140,6 +143,7 @@ class BuddyController(QObject):
         self.shot_saved.connect(self._on_shot_saved)
         self.weather_ready.connect(self._on_weather)
         self.painting_saved.connect(self._on_painting_saved)
+        self.update_checked.connect(self._on_update_checked)
         self.pet.menu_requested.connect(self.show_menu)
         self.pet.hover_changed.connect(self._hover_changed)
         self.pet.moved.connect(self._pet_moved)
@@ -1075,6 +1079,8 @@ class BuddyController(QObject):
         menu.addSeparator()
         add("Settings…", self.open_settings)
         add("About Buddy", self.open_about)
+        add(self._update_menu_label(), self._update_menu_clicked,
+           enabled=self._update_state not in ("checking", "applying"))
         if not tray:
             add("Hide Buddy", self.toggle_visible)
         add("Quit", self.app.quit)
@@ -1142,6 +1148,86 @@ class BuddyController(QObject):
 
     def open_about(self) -> None:
         AboutDialog(None).exec()
+
+    # -- checking GitHub for a newer version -----------------------------------------
+
+    def _repo_path(self) -> Path:
+        return updater.repo_root(self.settings["repo_path"])
+
+    def _update_menu_label(self) -> str:
+        return {
+            "checking": "Checking for updates…",
+            "available": "Update available - click to install",
+            "applying": "Updating… Buddy will restart",
+        }.get(self._update_state, "Check for updates")
+
+    def _update_menu_clicked(self) -> None:
+        if self._update_state == "available":
+            self.apply_update()
+        else:
+            self.check_for_updates()
+
+    def check_for_updates(self) -> None:
+        if self._update_state in ("checking", "applying") or self.demo:
+            if self.demo:
+                self.say("Demo mode: updates are only checked for real.")
+            return
+        self._update_state = "checking"
+        path = self._repo_path()
+
+        def work():
+            try:
+                result, problem = updater.check(path), ""
+            except updater.UpdateError as exc:
+                result, problem = None, str(exc)
+            except Exception:
+                log.exception("Update check failed")
+                result, problem = None, "something went wrong checking for updates."
+            self.update_checked.emit(result, problem)
+
+        threading.Thread(target=work, name="buddy-update-check", daemon=True).start()
+
+    def _on_update_checked(self, result, problem: str) -> None:
+        if problem:
+            self._update_state = "idle"
+            self.say(f"Couldn't check for updates: {problem}")
+            return
+        self._update_info = result
+        if result.available:
+            self._update_state = "available"
+            self.say(f"An update is ready ({result.remote[:7]}). Right-click me and choose "
+                    "\"Update available\" to install it.", seconds=12)
+        else:
+            self._update_state = "idle"
+            self.say("I'm already running the latest version!", seconds=5)
+
+    def apply_update(self) -> None:
+        if self._update_state != "available" or self._update_info is None:
+            return
+        box = QMessageBox(QMessageBox.Question, "Update Buddy?",
+                          "Pull the latest changes, rebuild and restart Buddy now?")
+        box.setInformativeText("Buddy will close for a minute while this happens, then "
+                              "reopen on its own.")
+        box.setWindowIcon(QIcon(character.head_icon()))
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        yes = box.addButton("Update now", QMessageBox.AcceptRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        self._update_state = "applying"
+        self.say("Updating... see you in a minute!", seconds=8)
+        try:
+            updater.start_update(self._repo_path(), self.work_dir, os.getpid())
+        except OSError as exc:
+            self._update_state = "available"
+            self.say(f"Couldn't start the update: {exc}")
+            return
+        self.state["position_x"] = self.pet.x()
+        self.store.save()
+        QTimer.singleShot(1200, self.app.quit)  # let the bubble above actually show first
 
     def open_settings(self) -> None:
         if self._settings_dialog is not None:
