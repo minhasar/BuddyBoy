@@ -1,0 +1,986 @@
+"""Entry point and the controller that wires monitors, emotions and windows together."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import random
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+
+from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QIcon
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+from buddy import config, mood as moods, phrases
+from buddy.alerts import Alert, AlertManager
+from buddy.conditions import CRITICAL, Condition, Evaluator
+from buddy.demo_data import DEMO_CHORES, DEMO_CULPRITS, DEMO_NUDGES
+from buddy.history import History
+from buddy.models import Snapshot, fmt_size
+from buddy.mood import SIGNATURES, EmotionEngine, Look, wellness_score
+from buddy.monitors import processes, recycle
+from buddy.monitors.worker import MonitorWorker
+from buddy.notices import QUIET_AFTER, Notice, NoticeBoard
+from buddy.nudges import BatteryCare, BreakTimer, Nudge
+from buddy.routine import CHORES, Routine, chore_values
+from buddy.stunts import (KARATE_MOVES, KARATE_SECONDS, LANDINGS, DropMemory,
+                          item_name)
+from buddy.ui import character, theme
+from buddy.ui.bubble import Bubble
+from buddy.ui.dashboard import Dashboard, build_rows
+from buddy.ui.pet_window import PetWindow
+from buddy.ui.settings_dialog import SettingsDialog
+from buddy.ui.summary import SummaryPopup
+from buddy.winutil import actions, autostart, fullscreen, instance
+from buddy.winutil.sound import SoundPlayer
+
+log = logging.getLogger("buddy")
+
+HOVER_DELAY_MS = 350
+HELD_MS = 3500  # dangling longer than this earns a remark
+
+
+class BuddyController(QObject):
+    # Signals carry results from background threads back to the UI thread.
+    snapshot_ready = Signal(object)
+    action_finished = Signal(str, bool, str)
+    culprit_found = Signal(int, object)
+
+    def __init__(self, app: QApplication, demo: bool = False):
+        super().__init__()
+        self.app = app
+        self.demo = demo
+        self.work_dir = config.data_dir()
+        self.store = config.Store.in_memory() if demo else config.Store.load()
+        self.snapshot: Snapshot | None = None
+        self.conditions: list[Condition] = []
+        self.look = Look(moods.CONTENT, "idle")
+        self.dnd = False
+        self._full_screen = False
+        self._last_sample: float | None = None
+        self._emptying = False
+        self._greeted = False
+        self._settings_dialog: SettingsDialog | None = None
+        self._lookup: tuple | None = None  # a bubble waiting to learn the culprit
+        self._lookup_count = 0
+        self._pets: list[float] = []
+        self._last_pet_line = self._last_pet_sound = 0.0
+        self.find_culprit = processes.find
+
+        if demo:
+            self.store.settings["thresholds"]["cpu"].update(warn_seconds=0, crit_seconds=0)
+            self.store.settings["check_network"] = True
+            # The tour schedules its own chores and naps.
+            self.store.settings.update(chores=False, naps=False, chattiness="chatty",
+                                       frozen_after_seconds=0)
+            self.alerts = AlertManager(self.state["snoozes"], gap=0, settle={})
+        else:
+            self.alerts = AlertManager(self.state["snoozes"])
+        self.evaluator = Evaluator()
+        self.engine = EmotionEngine()
+        self.history = History(self.state)
+        self.breaks = BreakTimer()
+        self.battery_care = BatteryCare(self.state["battery_care"])
+        self.routine = Routine(time.time())
+        self.drops = DropMemory()
+        self.notices = NoticeBoard(quiet_after=0 if demo else QUIET_AFTER)
+        self.sound = SoundPlayer(self.work_dir)
+
+        self.pet = PetWindow()
+        self.bubble = Bubble()
+        self.dashboard = Dashboard()
+        self.summary_popup = SummaryPopup()
+        self.tray = QSystemTrayIcon(QIcon(character.head_icon()), self)
+        self.tray_menu = QMenu()
+        self.tray_menu.setStyleSheet(theme.STYLE)
+        self.tray_menu.aboutToShow.connect(lambda: self._fill_menu(self.tray_menu, tray=True))
+        self._fill_menu(self.tray_menu, tray=True)
+        self.tray.setContextMenu(self.tray_menu)
+        self._tray_look: tuple = ()
+
+        self.pet.clicked.connect(self._pet_clicked)
+        self.pet.petted.connect(self.pet_buddy)
+        self.pet.picked_up.connect(self._picked_up)
+        self.pet.landed.connect(self._landed)
+        self.pet.noticed.connect(self._noticed)
+        self.pet.items_dropped.connect(self._items_dropped)
+        self.culprit_found.connect(self._on_culprit)
+        self.pet.menu_requested.connect(self.show_menu)
+        self.pet.hover_changed.connect(self._hover_changed)
+        self.pet.moved.connect(self._pet_moved)
+        self.bubble.body_clicked.connect(self.show_menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.snapshot_ready.connect(self.on_snapshot)
+        self.action_finished.connect(self._on_action_finished)
+
+        self._hover_timer = self._timer(HOVER_DELAY_MS, self._show_dashboard, start=False)
+        self._hover_timer.setSingleShot(True)
+        self._held_timer = self._timer(HELD_MS, self._held_too_long, start=False)
+        self._held_timer.setSingleShot(True)
+        self._mood_timer = self._timer(1000, self.refresh_look)
+        self._dnd_timer = self._timer(2000, self._check_surroundings)
+        self._chores_timer = self._timer(30_000, self._chores)
+
+        if demo:
+            from buddy.demo import DemoSource
+
+            self.monitor = DemoSource(self.on_snapshot)
+            self.monitor.scene_changed.connect(self._demo_scene)
+        else:
+            self.monitor = MonitorWorker(
+                lambda: self.store.settings, self.snapshot_ready.emit, self.work_dir)
+
+    def _timer(self, interval, slot, start=True) -> QTimer:
+        timer = QTimer(self)
+        timer.setInterval(interval)
+        timer.timeout.connect(slot)
+        if start:
+            timer.start()
+        return timer
+
+    @property
+    def settings(self) -> dict:
+        return self.store.settings
+
+    @property
+    def state(self) -> dict:
+        return self.store.state
+
+    # -- life cycle -----------------------------------------------------------
+
+    def start(self) -> None:
+        self._apply_settings()
+        self.pet.place(self.state["position_x"])
+        self.tray.show()
+        if self.state["visible"]:
+            self.pet.show()
+        self.monitor.start()
+
+    def shutdown(self) -> None:
+        self.monitor.stop()
+        self.state["position_x"] = self.pet.x()
+        self.store.save()
+        self.tray.hide()
+
+    def _apply_settings(self) -> None:
+        s = self.settings
+        self.pet.configure(s["scale"], s["walk"], s["drop_to_floor"],
+                           s["watch_pointer"], s["watch_distance_cm"])
+        self.sound.muted = not s["sound"]
+
+    # -- monitoring -------------------------------------------------------------
+
+    def on_snapshot(self, snap: Snapshot) -> None:
+        now = time.time()
+        elapsed = 0.0
+        if self._last_sample is not None:
+            elapsed = min(60.0, snap.monotonic - self._last_sample)
+        self._last_sample = snap.monotonic
+        self.snapshot = snap
+        self.conditions = self.evaluator.evaluate(snap, self.settings)
+        self.alerts.forget(self.evaluator.vanished)
+        self.history.record(self.conditions, datetime.now(), elapsed)
+        # Check storage and the bin more often while they are the problem.
+        self.monitor.attention = any(c.kind in ("disk", "recycle") for c in self.conditions)
+
+        hidden = not self.pet.isVisible()
+        # A Buddy you have hidden only interrupts for critical problems.
+        alert, fixed = self.alerts.update(
+            self.conditions, now, self.settings["alert_cooldown_minutes"] * 60,
+            quiet=self.dnd, min_severity=CRITICAL if hidden else 0)
+        if fixed:
+            self._celebrate(fixed)
+        if alert and hidden:
+            self._notify_in_tray(alert)
+        elif alert:
+            self._show_alert(alert)
+        self.battery_care.update(snap.battery, now)
+        came_back = self.breaks.update(
+            snap.idle, now, self.settings["break_length_minutes"] * 60)
+        self._watch_for_news(snap, now)
+        if not (alert or fixed or hidden or self.dnd):
+            if not self._deliver_notice(now):
+                if came_back and not self.conditions:
+                    self.say(phrases.welcome_back_line(), seconds=6)
+                else:
+                    self._maybe_nudge(snap, now)
+        self.refresh_look()
+        if self.dashboard.isVisible():
+            self._update_dashboard()
+        if not self._greeted and not self.demo:
+            self._greeted = True
+            quiet_start = not (self.conditions or self.dnd or hidden or self.bubble.isVisible())
+            if quiet_start and self.settings["chattiness"] != "quiet":
+                self.say(phrases.greeting(datetime.now().hour), seconds=7)
+
+    def refresh_look(self) -> None:
+        now = time.time()
+        activity = self._routine_step(now)
+        self.look = self.engine.decide(
+            self.conditions, self.snapshot, now,
+            streak_days=self.state["streak_days"],
+            urgent=self.alerts.urgent_keys(),
+            quiet=self.alerts.quiet_keys(now),
+            activity=activity)
+        self.pet.set_look(self.look)
+        if activity.started and self.look.prop == CHORES[activity.chore][1]:
+            self._narrate(activity.chore)
+        score = wellness_score(self.snapshot, self.conditions)
+        tip = f"Buddy: {self.look.mood}, wellness {score}/100"
+        if self.snapshot and self.snapshot.cpu is not None:
+            tip += f"\nCPU {self.snapshot.cpu:.0f}%  RAM {self.snapshot.ram or 0:.0f}%"
+        if tip != self.tray.toolTip():
+            self.tray.setToolTip(tip)
+        key = (self.look.mood, self.look.tint)
+        if key != self._tray_look:
+            self._tray_look = key
+            self.tray.setIcon(QIcon(character.head_icon(*key)))
+
+    # -- everyday life ------------------------------------------------------------
+
+    def _routine_step(self, now: float):
+        s = self.settings
+        snap = self.snapshot
+        calm = (snap is not None and not self.conditions
+                and wellness_score(snap, []) >= 70)
+        available = [chore for chore in CHORES if chore_values(chore, snap) is not None]
+        return self.routine.update(
+            now, calm=calm, idle=snap.idle if snap else 0.0, available=available,
+            chores=s["chores"], every=s["chore_minutes"] * 60,
+            naps=s["naps"], nap_after=s["nap_after_seconds"])
+
+    def _chatter(self, text: str, seconds: float = 6) -> None:
+        """Small talk: only on screen, and never over a bubble that has buttons."""
+        busy = self.bubble.isVisible() and self.bubble.has_actions
+        if self.pet.isVisible() and not self.dnd and not busy and self._lookup is None:
+            self.bubble.show_message(text, seconds=seconds)
+            self._place_bubble()
+
+    def _narrate(self, chore: str) -> None:
+        chattiness = self.settings["chattiness"]
+        if chattiness == "quiet" or (chattiness != "chatty" and random.random() > 0.5):
+            return
+        values = chore_values(chore, self.snapshot)
+        if values is not None:
+            self._chatter(phrases.chore_line(chore, values), seconds=7)
+
+    def _noticed(self) -> None:
+        """The pointer came close: Buddy stays up to watch it."""
+        self.routine.rouse(time.time())
+        self.refresh_look()
+
+    def _items_dropped(self, paths: list, from_left: bool) -> None:
+        """Play-fight whatever was dropped. The items themselves are never touched."""
+        if not paths:
+            return
+        # Looking up "is it a folder?" picks the picture; skip slow network shares.
+        folder = not paths[0].startswith(("//", "\\\\")) and os.path.isdir(paths[0])
+        name = item_name(paths[0]) if len(paths) == 1 else f"all {len(paths)} of you"
+        self._karate(name, folder, from_left)
+
+    def _karate(self, name: str, folder: bool, from_left: bool, move: str | None = None):
+        self.routine.poke(time.time())
+        self.engine.interrupt()
+        self.refresh_look()
+        self.pet.perform_stunt(
+            move or random.choice(KARATE_MOVES), KARATE_SECONDS,
+            "target_folder" if folder else "target_file", mirror=from_left)
+        if not self.dnd:
+            self.sound.play("karate")
+        self._chatter(phrases.karate_line(name), seconds=6)
+
+    def _picked_up(self) -> None:
+        self._hover_timer.stop()
+        self.dashboard.hide()
+        self.routine.poke(time.time())
+        self._held_timer.start()
+        if not self.dnd:
+            self.sound.play("whoop")
+
+    def _held_too_long(self) -> None:
+        if self.pet.current_animation() == "dangle":
+            self._chatter(phrases.drop_line("held"), seconds=5)
+
+    def _landed(self, height: float, travel: float) -> None:
+        self._held_timer.stop()
+        now = time.time()
+        self.routine.poke(now)
+        kind = self.drops.react(height, now, travel)
+        if kind is None:
+            self.refresh_look()
+            return
+        if kind in LANDINGS:
+            animation, seconds, cue = LANDINGS[kind]
+            self.pet.perform_stunt(animation, seconds)
+            if not self.dnd:
+                self.sound.play(cue)
+        self.refresh_look()
+        self._chatter(phrases.drop_line(kind), seconds=5)
+
+    # -- speaking ---------------------------------------------------------------
+
+    def _problem_actions(self, condition: Condition) -> list:
+        task = ("Task Manager", lambda: self.run_action("taskmgr", condition.key))
+        table = {
+            "cpu": [task],
+            "ram": [task],
+            "temperature": [task],
+            "disk": [("Storage settings", lambda: self.run_action("storage", condition.key))],
+            "recycle": [("Empty Bin…", self.empty_recycle_bin)],
+            "battery_health": [("Battery report",
+                                lambda: self.run_action("battery", condition.key))],
+            "network": [("Network settings",
+                         lambda: self.run_action("network", condition.key))],
+            "frozen": [task],
+            "device": [("Device Manager", lambda: self.run_action("devices", condition.key)),
+                       ("Ignore", lambda: self.ignore_devices(condition.values["ids"]))],
+        }
+        return table.get(condition.kind, [])
+
+    # -- news: camera, microphone, drives ------------------------------------------
+
+    def _watch_for_news(self, snap: Snapshot, now: float) -> None:
+        s = self.settings
+        if s["watch_camera_mic"]:
+            self.notices.media(snap.media, now, s["ignored_media_apps"])
+            ignored = s["ignored_media_apps"]
+            self.pet.badges = tuple(sorted(
+                {use.device for use in snap.media or () if use.app not in ignored}))
+        else:
+            self.notices.media((), now)
+            self.pet.badges = ()
+        if s["watch_new_drives"]:
+            self.notices.drives(snap.volumes, now)
+        else:
+            self.notices.forget_drives()
+
+    def _deliver_notice(self, now: float) -> bool:
+        """Say one piece of news, unless that would cover buttons still in use."""
+        if self.bubble.isVisible() and self.bubble.has_actions:
+            return False  # it stays pending until the bubble is gone
+        while True:
+            notice = self.notices.next(now)
+            if notice is None:
+                return False
+            topic = "media" if notice.kind == "media" else "drive"
+            self.notices.done(notice)
+            if not self.alerts.muted(f"nudge:{topic}", now):
+                self._show_notice(notice, now)
+                return True
+
+    def _show_notice(self, notice: Notice, now: float) -> None:
+        values = notice.values
+        buttons = []
+        if notice.kind == "media":
+            app, device = values["app"], values["device"]
+            look = Look(moods.UNEASY, "inspect", device)
+            buttons = [("Privacy settings", lambda: self.run_action(f"privacy:{device}")),
+                       ("Ignore app", lambda: self.ignore_media_app(app))]
+        elif notice.kind == "drive_added":
+            look = Look(moods.HAPPY, "happy_jump", "usb")
+            buttons = [("Open drive", lambda: self.run_action(f"drive:{values['letter']}"))]
+        else:
+            look = Look(moods.CONTENT, "idle")
+        self.alerts.spoke(now)
+        self.engine.interrupt()
+        self.routine.poke(now)
+        self.engine.act(look, now, 7)
+        snooze = None
+        if buttons:
+            topic = "media" if notice.kind == "media" else "drive"
+            snooze = lambda span: self.snooze(f"nudge:{topic}", span)
+        self.bubble.show_message(
+            phrases.notice_line(notice.kind, values), actions=buttons, snooze=snooze,
+            seconds=16 if buttons else 6)
+        self._place_bubble()
+        self.sound.play("alert" if notice.kind == "media" else "summary")
+
+    def ignore_media_app(self, app: str) -> None:
+        if app not in self.settings["ignored_media_apps"]:
+            self.settings["ignored_media_apps"].append(app)
+        self.store.save()
+        if self.snapshot:
+            self._watch_for_news(self.snapshot, time.time())
+        self.say(f"Okay, I won't mention {app} using them again.", seconds=5)
+
+    def ignore_devices(self, ids: list) -> None:
+        known = self.settings["ignored_devices"]
+        known.extend(i for i in ids if i not in known)
+        self.store.save()
+        # Ignoring is not fixing: drop the problem without a celebration.
+        self.alerts.forget({"device"})
+        self.evaluator.active.pop("device", None)
+        self.conditions = [c for c in self.conditions if c.key != "device"]
+        self.say("Okay, I'll stop mentioning it.", seconds=5)
+        self.refresh_look()
+
+    def _needs_lookup(self, condition: Condition) -> bool:
+        """Per-app memory alerts already know their app."""
+        return (condition.kind in ("cpu", "ram") and "app" not in condition.values
+                and self.settings["name_culprit"])
+
+    def _speak_about(self, condition: Condition, level: int, show) -> None:
+        """Call `show(text)`, first finding the app responsible if that applies."""
+        self._lookup = None  # a newer message replaces any still being prepared
+        if not self._needs_lookup(condition):
+            show(phrases.alert_line(condition, level))
+            return
+        self._lookup_count += 1
+        ticket = self._lookup_count
+        self._lookup = (ticket, condition, level, show)
+        if self.demo:  # never inspects the real machine
+            self._on_culprit(ticket, DEMO_CULPRITS[condition.kind])
+            return
+        find = self.find_culprit
+
+        def run():
+            try:
+                culprit = find(condition.kind)
+            except Exception:
+                log.exception("Could not look through the running programs")
+                culprit = None
+            self.culprit_found.emit(ticket, culprit)
+
+        threading.Thread(target=run, name="buddy-culprit", daemon=True).start()
+
+    def _on_culprit(self, ticket: int, culprit) -> None:
+        if self._lookup is None or self._lookup[0] != ticket:
+            return
+        _, condition, level, show = self._lookup
+        self._lookup = None
+        show(phrases.alert_line(condition, level, culprit=culprit))
+
+    def _still_wanted(self, condition: Condition) -> bool:
+        """Things may have changed while the culprit was being looked up."""
+        current = next((c for c in self.conditions if c.key == condition.key), None)
+        return (current is not None and not self.dnd
+                and not self.alerts.is_snoozed(current, time.time()))
+
+    def _show_alert(self, alert: Alert) -> None:
+        condition = alert.condition
+        urgent = condition.severity == CRITICAL or alert.level >= 2
+
+        def show(text):
+            if not (self._still_wanted(condition) and self.pet.isVisible()):
+                return
+            self.engine.interrupt()
+            self.routine.poke(time.time())
+            self.bubble.show_message(
+                text,
+                actions=self._problem_actions(condition),
+                snooze=lambda span: self.snooze(condition.key, span, condition.severity),
+                urgent=urgent,
+                seconds=22 if urgent else 14)
+            self._place_bubble()
+            self.sound.play("urgent" if urgent else "alert")
+
+        self._speak_about(condition, alert.level, show)
+
+    def _maybe_nudge(self, snap: Snapshot, now: float) -> None:
+        """Break and battery-care reminders wait for a quiet moment."""
+        if any(c.severity == CRITICAL for c in self.conditions) or not self.alerts.can_speak(now):
+            return
+        candidates = []
+        if self.settings["battery_care"]:
+            candidates.append(self.battery_care.due(
+                now, self.settings["battery_care_hours"] * 3600))
+        if self.settings["break_reminders"]:
+            candidates.append(self.breaks.due(
+                now, self.settings["break_after_minutes"] * 60, snap.idle))
+        for nudge in candidates:
+            if nudge and not self.alerts.muted(f"nudge:{nudge.key}", now):
+                self._show_nudge(nudge, now)
+                return
+
+    def _show_nudge(self, nudge: Nudge, now: float) -> None:
+        if nudge.key == "break":
+            self.breaks.shown(now)
+            look = Look(moods.CONTENT, "stretch")
+            buttons = [("I'm on it", lambda: self.breaks.restart(time.time()))]
+        else:
+            self.battery_care.shown(now)
+            look = Look(moods.CONTENT, "idle", "full_battery")
+            buttons = [("Battery report", lambda: self.run_action("battery"))]
+        self.alerts.spoke(now)
+        self.engine.interrupt()
+        self.routine.poke(now)
+        self.engine.act(look, now, 12)
+        key = f"nudge:{nudge.key}"
+        self.bubble.show_message(
+            phrases.nudge_line(nudge.key, nudge.values), actions=buttons,
+            snooze=lambda span: self.snooze(key, span), seconds=20)
+        self._place_bubble()
+        self.sound.play("summary")
+
+    # -- petting ------------------------------------------------------------
+
+    def pet_buddy(self) -> None:
+        now = time.time()
+        self._hover_timer.stop()
+        self.dashboard.hide()
+        self._pets = [t for t in self._pets if now - t < 20] + [now]
+        worst = self.conditions[0] if self.conditions else None
+        if worst is not None and worst.severity == CRITICAL:
+            reaction = "critical"  # no time for cuddles: Buddy keeps panicking
+        else:
+            if len(self._pets) >= 3:
+                reaction, look = "giggle", Look(moods.HAPPY, "giggle")
+            elif self.look.animation == "sleep" or (
+                    self.look.animation == "petted" and self.look.mood == moods.SLEEPY):
+                reaction, look = "asleep", Look(moods.SLEEPY, "petted")
+            elif worst is not None:
+                _, prop, tint = SIGNATURES[worst.kind]
+                reaction, look = "troubled", Look(moods.CONTENT, "petted", prop, tint)
+            else:
+                reaction, look = "happy", Look(moods.HAPPY, "petted")
+            self.engine.act(look, now, 4)
+        if reaction != "asleep":  # a gentle first stroke lets Buddy sleep on
+            self.routine.poke(now)
+        self.refresh_look()
+        if self.dnd:
+            return
+        # Never talk over a bubble whose buttons are still waiting for you.
+        busy = self.bubble.isVisible() and self.bubble.has_actions
+        if not busy and now - self._last_pet_line >= 8:
+            self._last_pet_line = now
+            self.say(phrases.pet_line(reaction, worst.label if worst else ""), seconds=4)
+        if now - self._last_pet_sound >= 3:
+            self._last_pet_sound = now
+            self.sound.play("pet")
+
+    def _celebrate(self, fixed: list[Condition]) -> None:
+        self.routine.poke(time.time())
+        self.engine.celebrate(time.time())
+        if self.dnd or not self.pet.isVisible():
+            return
+        self.bubble.show_message(phrases.fixed_line(fixed[0].kind), seconds=8)
+        self._place_bubble()
+        self.sound.play("celebrate")
+
+    def _notify_in_tray(self, alert: Alert) -> None:
+        def show(text):
+            if self._still_wanted(alert.condition):
+                self.tray.showMessage("Buddy needs you", text, QSystemTrayIcon.Warning, 10_000)
+                self.sound.play("urgent")
+
+        self._speak_about(alert.condition, alert.level, show)
+
+    def say(self, text: str, seconds: float = 8) -> None:
+        if self.pet.isVisible() and not self.dnd:
+            self.bubble.show_message(text, seconds=seconds)
+            self._place_bubble()
+        else:
+            self.tray.showMessage("Buddy", text, QSystemTrayIcon.Information, 6000)
+
+    def snooze(self, key: str, span: str, severity: int = CRITICAL) -> None:
+        now = datetime.now()
+        if span == "hour":
+            until = now + timedelta(hours=1)
+        else:
+            until = datetime.combine(now.date() + timedelta(days=1), datetime.min.time())
+        self.alerts.snooze(key, until.timestamp(), severity)
+        self.store.save()
+        when = "for an hour" if span == "hour" else "until tomorrow"
+        self.say(f"Okay, I'll hush {when}.", seconds=4)
+        self.refresh_look()
+
+    def resume_alerts(self) -> None:
+        self.alerts.clear_snoozes()
+        self.store.save()
+        self.say("I'm listening again!", seconds=4)
+
+    # -- user actions -------------------------------------------------------------
+
+    def run_action(self, name: str, condition_key: str | None = None) -> None:
+        if condition_key:
+            self.alerts.acknowledge(condition_key, time.time())
+        if name == "battery":
+            self.say("Writing the battery report...", seconds=5)
+            self._in_background("battery", lambda: actions.show_battery_report(self.work_dir))
+            return
+        target, _, detail = name.partition(":")
+        if target == "drive" and self.demo:
+            self.say("Demo mode: that drive is only pretend.")
+            return
+        if target == "privacy":
+            ok, message = actions.open_privacy_settings(detail)
+        elif target == "drive":
+            ok, message = actions.open_drive(detail)
+        else:
+            opener = {"taskmgr": actions.open_task_manager,
+                      "storage": actions.open_storage_settings,
+                      "network": actions.open_network_settings,
+                      "devices": actions.open_device_manager}[target]
+            ok, message = opener()
+        if not ok:
+            self.say(message)
+
+    def empty_recycle_bin(self) -> None:
+        """The only destructive thing Buddy can do, and only after a clear yes."""
+        if self._emptying:
+            return
+        if self.demo:
+            self.say("Demo mode: I won't touch your real Recycle Bin.")
+            return
+        info = recycle.query()
+        if info is not None and info.items == 0:
+            self.say("My bin is already empty!")
+            self.monitor.refresh_now()
+            return
+        self._emptying = True  # also stops a second dialog stacking up
+        confirmed = False
+        try:
+            confirmed = self._confirm_empty(info)
+        finally:
+            self._emptying = confirmed
+        if not confirmed:
+            return
+        self.say("Taking out the rubbish...", seconds=5)
+
+        def work():
+            import pythoncom
+
+            pythoncom.CoInitialize()
+            try:
+                return recycle.empty()
+            finally:
+                pythoncom.CoUninitialize()
+
+        self._in_background("empty", work)
+
+    def _confirm_empty(self, info) -> bool:
+        what = "everything" if info is None else \
+            f"{info.items} item{'s' if info.items != 1 else ''} ({fmt_size(info.size)})"
+        box = QMessageBox(QMessageBox.Warning, "Empty Recycle Bin?",
+                          f"Permanently delete {what} from the Recycle Bin on all drives?")
+        box.setInformativeText("This cannot be undone.")
+        box.setWindowIcon(QIcon(character.head_icon()))
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        yes = box.addButton("Empty Recycle Bin", QMessageBox.DestructiveRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)  # pressing Enter must not delete anything
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _in_background(self, name: str, work) -> None:
+        def run():
+            try:
+                ok, message = work()
+            except Exception as exc:
+                log.exception("Action %s failed", name)
+                ok, message = False, f"That didn't work: {exc}"
+            self.action_finished.emit(name, ok, message)
+
+        threading.Thread(target=run, name=f"buddy-{name}", daemon=True).start()
+
+    def _on_action_finished(self, name: str, ok: bool, message: str) -> None:
+        if name == "empty":
+            self._emptying = False
+            self.monitor.refresh_now()  # so the celebration happens right away
+            if ok and not any(c.kind == "recycle" for c in self.conditions):
+                self._celebrate_tidy()
+        if not ok:
+            self.say(message)
+
+    def _celebrate_tidy(self) -> None:
+        """Thanks for emptying a bin that wasn't bothering Buddy yet."""
+        self.engine.celebrate(time.time())
+        self.say(phrases.fixed_line("recycle"))
+        self.sound.play("celebrate")
+
+    # -- menus ---------------------------------------------------------------
+
+    def _fill_menu(self, menu: QMenu, tray: bool) -> None:
+        for old in menu.findChildren(QMenu, options=Qt.FindDirectChildrenOnly):
+            old.deleteLater()  # clear() alone would leave old submenus behind
+        menu.clear()
+
+        def add(label, slot, checked: bool | None = None, enabled: bool = True) -> QAction:
+            action = menu.addAction(label)
+            if checked is not None:
+                action.setCheckable(True)
+                action.setChecked(checked)
+            action.setEnabled(enabled)
+            action.triggered.connect(lambda _=False: slot())
+            return action
+
+        if tray:
+            visible = self.pet.isVisible()
+            add("Hide Buddy" if visible else "Show Buddy", self.toggle_visible)
+            menu.addSeparator()
+        else:
+            add("Pet Buddy", self.pet_buddy)
+            menu.addSeparator()
+        has_battery = self.snapshot is None or self.snapshot.battery is not None
+        add("Empty Recycle Bin…", self.empty_recycle_bin, enabled=not self._emptying)
+        add("Open Storage settings", lambda: self.run_action("storage"))
+        add("Open Task Manager", lambda: self.run_action("taskmgr"))
+        add("Show battery report", lambda: self.run_action("battery"), enabled=has_battery)
+        menu.addSeparator()
+        snooze = menu.addMenu("Snooze alerts")
+        snooze.addAction("For 1 hour", lambda: self.snooze("all", "hour"))
+        snooze.addAction("For the rest of today", lambda: self.snooze("all", "today"))
+        resume = snooze.addAction("Resume alerts", self.resume_alerts)
+        resume.setEnabled(bool(self.state["snoozes"]))
+        add("Do Not Disturb", self.toggle_dnd, checked=self.state["dnd_manual"])
+        add("Mute sounds", self.toggle_mute, checked=not self.settings["sound"])
+        add("Today's summary", self.show_summary)
+        menu.addSeparator()
+        add("Settings…", self.open_settings)
+        if not tray:
+            add("Hide Buddy", self.toggle_visible)
+        add("Quit", self.app.quit)
+
+    def show_menu(self, where: QPoint | None = None) -> None:
+        self.routine.poke(time.time())
+        self._hover_timer.stop()
+        self.dashboard.hide()
+        menu = QMenu(self.pet)
+        menu.setStyleSheet(theme.STYLE)
+        self._fill_menu(menu, tray=False)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(where or QCursor.pos())
+
+    def _tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            if not self.pet.isVisible():
+                self.toggle_visible()
+            else:
+                self._pet_clicked()
+
+    def toggle_visible(self) -> None:
+        show = not self.pet.isVisible()
+        self.state["visible"] = show
+        if show:
+            # Asking to see Buddy beats auto-hide until the next check.
+            self.dnd = self._full_screen = False
+            self.pet.show()
+            self.pet.snap_to_screen()
+        else:
+            self._hide_windows()
+        self.store.save()
+
+    def toggle_dnd(self) -> None:
+        self.state["dnd_manual"] = not self.state["dnd_manual"]
+        self.store.save()
+        if self.state["dnd_manual"]:
+            self.bubble.hide()
+        self._check_surroundings()
+
+    def toggle_mute(self) -> None:
+        self.settings["sound"] = not self.settings["sound"]
+        self.sound.muted = not self.settings["sound"]
+        self.store.save()
+
+    def open_settings(self) -> None:
+        if self._settings_dialog is not None:
+            self._settings_dialog.raise_()
+            self._settings_dialog.activateWindow()
+            return
+        blocked = autostart.unsupported_reason()
+        if self.demo:
+            blocked = "Not available in demo mode."
+        was_on = autostart.is_enabled()
+        dialog = SettingsDialog(self.settings, was_on, blocked)
+        dialog.setWindowIcon(QIcon(character.head_icon()))
+        self._settings_dialog = dialog
+        try:
+            if dialog.exec() != SettingsDialog.Accepted:
+                return
+            new = dialog.result_settings
+            thresholds_changed = new["thresholds"] != self.settings["thresholds"]
+            self.store.settings = new
+            if blocked is None and dialog.autostart.isChecked() != was_on:
+                try:
+                    autostart.set_enabled(dialog.autostart.isChecked())
+                except OSError as exc:
+                    QMessageBox.warning(None, "Buddy", f"Could not change start-up: {exc}")
+            if thresholds_changed:
+                # New limits are not the user "fixing" anything.
+                self.evaluator.reset()
+                self.alerts.forget()
+                self.bubble.hide()
+            self._apply_settings()
+            self.store.save()
+            self.monitor.refresh_now()
+        finally:
+            self._settings_dialog = None
+            dialog.deleteLater()
+
+    def show_summary(self) -> None:
+        self.history.roll_over(datetime.now())
+        title, lines = self.history.summary()
+        self.summary_popup.show_summary(title, lines, not self.state["today"]["warnings"])
+
+    # -- pet interaction ----------------------------------------------------------
+
+    def _pet_clicked(self) -> None:
+        self._hover_timer.stop()
+        was_asleep = self.look.animation == "sleep"
+        self.routine.poke(time.time())
+        self.refresh_look()
+        score = wellness_score(self.snapshot, self.conditions)
+        if not self.conditions:
+            self._lookup = None
+            line = phrases.wake_line() if was_asleep else \
+                phrases.status_line(score, [], self.state["streak_days"])
+            self.bubble.show_message(line, seconds=6)
+            self._place_bubble()
+            return
+        condition = self.conditions[0]
+        self.alerts.acknowledge(condition.key, time.time())
+
+        def show(text):
+            self.bubble.show_message(
+                text,
+                actions=self._problem_actions(condition),
+                snooze=lambda span: self.snooze(condition.key, span, condition.severity),
+                urgent=condition.severity == CRITICAL)
+            self._place_bubble()
+
+        if self._needs_lookup(condition):
+            self.bubble.show_message("Let me see what's going on...", seconds=5)
+            self._place_bubble()
+        self._speak_about(condition, 0, show)
+
+    def _hover_changed(self, inside: bool) -> None:
+        if inside:
+            self._hover_timer.start()
+        else:
+            self._hover_timer.stop()
+            self.dashboard.hide()
+
+    def _update_dashboard(self) -> None:
+        self.dashboard.set_data(build_rows(self.snapshot, self.conditions),
+                                wellness_score(self.snapshot, self.conditions), self.look.mood)
+
+    def _show_dashboard(self) -> None:
+        if QApplication.activePopupWidget() is not None or not self.pet.isVisible():
+            return
+        self._update_dashboard()
+        self.dashboard.show_beside(self.pet.geometry(), self.pet.area())
+
+    def _place_bubble(self) -> None:
+        self.bubble.follow(self.pet.head_anchor(), self.pet.area())
+
+    def _pet_moved(self) -> None:
+        if self.bubble.isVisible():
+            self._place_bubble()
+        self.dashboard.hide()
+        self.state["position_x"] = self.pet.x()
+
+    # -- housekeeping ---------------------------------------------------------------
+
+    def _hide_windows(self) -> None:
+        self._hover_timer.stop()
+        for window in (self.pet, self.bubble, self.dashboard):
+            window.hide()
+
+    def _check_surroundings(self) -> None:
+        busy = bool(self.state["dnd_manual"])
+        full_screen = False
+        if self.settings["auto_dnd"]:
+            try:
+                full_screen = fullscreen.is_busy()
+            except OSError:
+                log.exception("Full-screen check failed")
+        busy = busy or full_screen
+        if busy == self.dnd and full_screen == self._full_screen:
+            return
+        self.dnd = busy
+        self._full_screen = full_screen
+        if busy:
+            self.bubble.hide()
+            self.summary_popup.hide()
+        # Full screen hides Buddy altogether; manual DND only silences.
+        if full_screen:
+            self._hide_windows()
+        elif self.state["visible"] and not self.pet.isVisible():
+            self.pet.show()
+            self.pet.snap_to_screen()
+
+    def _chores(self) -> None:
+        now = datetime.now()
+        if (self.settings["daily_summary"] and not self.dnd and not self.demo
+                and self.history.summary_due(now, self.settings["daily_summary_time"])):
+            self.history.mark_summary_shown(now)
+            self.show_summary()
+            self.sound.play("summary")
+        if self.pet.isVisible():
+            self.pet.snap_to_screen()
+        self.store.save()
+
+    def _demo_scene(self, name: str) -> None:
+        log.info("Demo scene: %s", name)
+        self.tray.setToolTip(f"Buddy demo: {name}")
+        if name == "a healthy week":
+            self.state["streak_days"] = 7
+            self.state["today"]["warnings"] = {}
+            self.engine.interrupt()
+        elif name in DEMO_NUDGES:
+            self._show_nudge(DEMO_NUDGES[name], time.time())
+        elif name == "being petted":
+            self.engine.interrupt()
+            self._pets.clear()
+            self._last_pet_line = 0.0
+            self.pet_buddy()
+            # ... and a few strokes later Buddy gets the giggles.
+            QTimer.singleShot(4000, self.pet_buddy)
+            QTimer.singleShot(5500, self.pet_buddy)
+        elif name in DEMO_CHORES:
+            self.engine.interrupt()
+            self.routine.force(DEMO_CHORES[name], time.time(), 11)
+        elif name == "karate: a file":  # no real file is involved
+            self._karate("report.docx", False, False, "karate_kick")
+        elif name == "karate: a folder":
+            self._karate("Old Photos", True, True, "karate_chop")
+        elif name == "a long drop":
+            self.engine.interrupt()
+            self.routine.poke(time.time())
+            self.pet.toss()
+
+
+def _setup_logging(verbose: bool) -> None:
+    from logging.handlers import RotatingFileHandler
+
+    handlers: list[logging.Handler] = [RotatingFileHandler(
+        config.data_dir() / "buddy.log", maxBytes=200_000, backupCount=1, encoding="utf-8")]
+    if sys.stderr is not None:  # absent under pythonw and the windowed exe
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    sys.excepthook = lambda *info: log.error("Unhandled error", exc_info=info)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="buddy", description="A pet that watches your PC's health.")
+    parser.add_argument("--demo", action="store_true",
+                        help="tour every reaction with made-up readings")
+    parser.add_argument("--check", action="store_true",
+                        help="print one set of readings and exit (changes nothing)")
+    parser.add_argument("--verbose", action="store_true", help="detailed log")
+    args = parser.parse_args(argv)
+
+    if args.check:
+        from buddy.check import run_check
+
+        return run_check()
+
+    _setup_logging(args.verbose)
+    lock = instance.acquire("Local\\BuddyDesktopPetDemo" if args.demo else "Local\\BuddyDesktopPet")
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName("Buddy")
+    app.setQuitOnLastWindowClosed(False)  # closing a dialog must not end Buddy
+    if lock is None:
+        QMessageBox.information(None, "Buddy", "Buddy is already running. Look in the tray.")
+        return 0
+    controller = BuddyController(app, demo=args.demo)
+    app.aboutToQuit.connect(controller.shutdown)
+    app.commitDataRequest.connect(lambda _manager: controller.store.save())
+    controller.start()
+    return app.exec()

@@ -1,0 +1,3 @@
+PySide6-Essentials>=6.6   # QtCore, QtGui, QtWidgets only (much smaller than "PySide6")
+psutil>=5.9
+pywin32>=306
