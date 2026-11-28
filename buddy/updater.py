@@ -117,10 +117,20 @@ def check(path: Path) -> UpdateCheck:
 SCRIPT = textwrap.dedent(r"""
     # Written by Buddy to update itself. Waits for Buddy to close, pulls the
     # latest code, rebuilds, and starts the new version. Logs to update.log.
+    # The previous build is kept as a backup until the new one is confirmed
+    # to work, and Buddy is relaunched - the old version if anything failed,
+    # the new one otherwise - so a failed update never leaves nothing running.
     $ErrorActionPreference = "Stop"
     $repo = "{repo}"
     $log = "{log}"
     $pid_to_wait = {pid}
+    $dist = Join-Path $repo "dist\Buddy"
+    $backup = Join-Path $repo "dist\Buddy.backup"
+
+    function Write-Log($text) {{
+        "{{0:u}} {{1}}" -f (Get-Date), $text | Out-File -FilePath $log -Append -Encoding utf8
+    }}
+
     "{{0:u}} starting" -f (Get-Date) | Out-File -FilePath $log -Encoding utf8
     try {{
         if ($pid_to_wait) {{
@@ -139,12 +149,45 @@ SCRIPT = textwrap.dedent(r"""
         # $ErrorActionPreference it sets for itself.
         cmd /c "git pull --ff-only origin main >> `"$log`" 2>&1"
         if ($LASTEXITCODE -ne 0) {{ throw "git pull failed" }}
+        Write-Log "pulled the latest code"
+
+        if (Test-Path $backup) {{ Remove-Item $backup -Recurse -Force }}
+        if (Test-Path $dist) {{ Rename-Item $dist "Buddy.backup" }}
         cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$repo\build.ps1`" >> `"$log`" 2>&1"
-        if ($LASTEXITCODE -ne 0) {{ throw "build failed" }}
-        Start-Process -FilePath "$repo\dist\Buddy\Buddy.exe"
-        "{{0:u}} done" -f (Get-Date) | Out-File -FilePath $log -Append -Encoding utf8
+        $built = ($LASTEXITCODE -eq 0) -and (Test-Path "$dist\Buddy.exe")
+        if ($built) {{
+            # A successful PyInstaller build is not proof the result actually
+            # runs - a broken module can still get bundled and only fail the
+            # moment the exe starts. Launch it briefly to check.
+            Write-Log "build finished; checking that it actually starts"
+            $probe = Start-Process -FilePath "$dist\Buddy.exe" -PassThru
+            Start-Sleep -Seconds 3
+            $probe.Refresh()
+            if ($probe.HasExited) {{
+                $built = $false
+                Write-Log "the new build crashed on startup (exit code $($probe.ExitCode))"
+            }} else {{
+                Stop-Process -Id $probe.Id -Force
+                Start-Sleep -Seconds 1  # let it fully release before relaunching for real
+            }}
+        }}
+        if (-not $built) {{
+            Write-Log "the rebuild failed; restoring the previous version"
+            if (Test-Path $dist) {{ Remove-Item $dist -Recurse -Force }}
+            if (Test-Path $backup) {{ Rename-Item $backup "Buddy" }}
+            throw "build failed"
+        }}
+        Remove-Item $backup -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log "rebuilt successfully"
     }} catch {{
-        "{{0:u}} FAILED: $_" -f (Get-Date) | Out-File -FilePath $log -Append -Encoding utf8
+        Write-Log "FAILED: $_"
+    }} finally {{
+        if (Test-Path "$dist\Buddy.exe") {{
+            Start-Process -FilePath "$dist\Buddy.exe"
+            Write-Log "relaunched Buddy"
+        }} else {{
+            Write-Log "nothing to relaunch - Buddy is not running"
+        }}
     }}
     """)
 

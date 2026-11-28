@@ -113,8 +113,27 @@ def test_update_script_renders_valid_looking_powershell(tmp_path):
     assert str(tmp_path) in text and "1234" in text
     assert "{repo}" not in text and "{pid}" not in text  # every placeholder was filled in
     assert text.count("try {") == 1 and text.count("} catch {") == 1
+    assert text.count("} finally {") == 1
     # braces balance, so the script at least isn't obviously malformed
     assert text.count("{") == text.count("}")
+
+
+def test_update_script_backs_up_before_rebuilding_and_always_tries_to_relaunch(tmp_path):
+    text = updater.SCRIPT.format(repo=str(tmp_path), log=str(tmp_path / "update.log"), pid=0)
+    assert "Buddy.backup" in text
+    assert "Rename-Item $dist" in text  # back up the old build...
+    assert "Rename-Item $backup" in text  # ...and restore it if the new one fails
+    assert "Start-Process" in text and 'Test-Path "$dist\\Buddy.exe"' in text
+
+
+def test_update_script_verifies_the_build_actually_runs(tmp_path):
+    """A "successful" PyInstaller build can still bundle a module that fails
+    to import, producing an exe that crashes the instant it starts - proven
+    by a real rehearsal, not assumed. The script must launch the new build
+    and check it survives before trusting it."""
+    text = updater.SCRIPT.format(repo=str(tmp_path), log=str(tmp_path / "update.log"), pid=0)
+    assert "probe.HasExited" in text and "crashed on startup" in text
+    assert "Stop-Process -Id $probe.Id" in text
 
 
 def test_start_update_launches_a_detached_script(monkeypatch, tmp_path):
