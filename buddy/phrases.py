@@ -212,6 +212,17 @@ FIXED_LINES = {
     "device": ["All devices are behaving now!"],
 }
 
+# Said now and then while enjoying a hobby.
+HOBBY_LINES = {
+    "read": ["This book is a page-turner!", "Just one more chapter..."],
+    "dance": ["Dance break! La la la!", "This is my favourite song!"],
+    "ball": ["Look, three balls! No hands... well, two.", "Don't distract me, I'm on a streak!"],
+    "exercise": ["One more rep! Staying in shape.", "Even caretakers need exercise!"],
+    "tea": ["A little tea for me. Lovely.", "Mmm. Perfect temperature."],
+    "bubbles": ["Bubbles! Pop one for me.", "That one's the biggest yet!"],
+    "paint": ["Time to paint something!", "Inspiration has struck!"],
+}
+
 # News, not problems. Said once.
 NOTICE_LINES = {
     "microphone": ["{app} is using your microphone.",
@@ -276,6 +287,24 @@ def wake_line(rng=random) -> str:
 
 def drop_line(kind: str, rng=random) -> str:
     return rng.choice(DROP_LINES[kind])
+
+
+def hobby_line(hobby: str, rng=random) -> str:
+    return rng.choice(HOBBY_LINES[hobby])
+
+
+def weather_line(report, headline=None) -> str:
+    """`report` is a weather.Report, `headline` an optional weather.Headline."""
+    text = (f"{report.city} now: {report.temperature}°C and {report.sky}. "
+            f"Today {report.low} to {report.high}°C")
+    if report.rain_chance is not None:
+        text += f", {report.rain_chance}% chance of rain"
+    text += "."
+    if report.events:
+        text += f" Heads up: {', '.join(report.events[:3])}."
+    if headline is not None:
+        text += f"\nIn the news: {headline.title} ({headline.source})"
+    return text
 
 
 def notice_line(kind: str, values: dict, rng=random) -> str:

@@ -24,6 +24,8 @@ FPS = {
     "dangle": 24, "falling": 30, "land_soft": 28, "land_wobble": 24, "land_splat": 18,
     "sweep": 16, "inspect": 14, "listen": 10, "organize": 14, "write": 16, "water": 14,
     "polish": 18, "karate_ready": 20, "karate_kick": 32, "karate_chop": 32,
+    "photo_aim": 20, "photo_snap": 30, "read": 10, "dance": 22, "juggle": 24,
+    "exercise": 18, "sip": 12, "blow": 16, "paint": 16, "read_news": 10,
 }
 WATCHING_FPS = 20  # eyes that lag behind the pointer look broken
 READY_SECONDS = 60.0  # a guard stance ends sooner, when the file leaves or lands
@@ -77,6 +79,9 @@ class PetWindow(QWidget):
         self._stunt_prop: str | None = None
         self._mirror = False
         self.badges: tuple[str, ...] = ()  # camera / microphone in use
+        self.art = None  # the picture on the easel while painting
+        self.skin = character.DEFAULT_SKIN
+        self.topper = character.DEFAULT_TOPPER
         self.watch_enabled = True
         self.watch_cm = 2.0
         self.watcher = Watcher()
@@ -90,13 +95,17 @@ class PetWindow(QWidget):
     # -- public --------------------------------------------------------------
 
     def configure(self, scale: float, walk: bool, drop_to_floor: bool,
-                  watch: bool = True, watch_cm: float = 2.0) -> None:
+                  watch: bool = True, watch_cm: float = 2.0,
+                  skin: str = character.DEFAULT_SKIN,
+                  topper: str = character.DEFAULT_TOPPER) -> None:
         old_center = self.x() + self.width() // 2
         self.scale = max(0.5, min(2.0, float(scale)))
         self.walk_enabled = walk
         self.drop_to_floor = drop_to_floor
         self.watch_enabled = watch
         self.watch_cm = watch_cm
+        self.skin = skin
+        self.topper = topper
         self.resize(int(character.WIDTH * self.scale), int(character.HEIGHT * self.scale))
         if self.isVisible():
             self.move(old_center - self.width() // 2, self.y())
@@ -329,7 +338,8 @@ class PetWindow(QWidget):
                 prop = None
             look = Look(mood, self._animation, prop, look.tint)
         character.paint_buddy(painter, look, time.monotonic() - self._started, self._facing,
-                              gaze=self._gaze, mirror=mirror, badges=self.badges)
+                              gaze=self._gaze, mirror=mirror, badges=self.badges, art=self.art,
+                              skin=self.skin, topper=self.topper)
         painter.end()
 
     def mousePressEvent(self, event):

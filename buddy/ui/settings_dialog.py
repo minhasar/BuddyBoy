@@ -6,10 +6,12 @@ import copy
 
 from PySide6.QtCore import Qt, QTime
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QGridLayout, QLabel, QMessageBox, QPushButton,
-                               QSpinBox, QTabWidget, QTimeEdit, QVBoxLayout, QWidget)
+                               QFormLayout, QGridLayout, QLabel, QLineEdit, QMessageBox,
+                               QPushButton, QSpinBox, QTabWidget, QTimeEdit, QVBoxLayout,
+                               QWidget)
 
 from buddy.config import DEFAULT_SETTINGS, THRESHOLD_NAMES, validate_thresholds
+from buddy.ui import character
 
 # key -> (suffix, minimum, maximum)
 THRESHOLD_ROWS = {
@@ -62,6 +64,10 @@ PERSONALITY = [
     ]),
     ("watch_pointer", "Watch the mouse pointer when it comes close", [
         ("watch_distance_cm", "Notice it within", 1, 15, " cm"),
+    ]),
+    ("hobbies", "Enjoy hobbies in quiet moments", []),
+    ("painting", "Paint pictures and save them in Pictures", [
+        ("paintings_per_day", "At most per day", 1, 20, ""),
     ]),
 ]
 
@@ -177,6 +183,14 @@ class SettingsDialog(QDialog):
         for scale in SCALES:
             self.size_choice.addItem(f"{int(scale * 100)} %", scale)
         form.addRow("Buddy's size", self.size_choice)
+        self.skin_choice = QComboBox()
+        for key, (label, _colors) in character.SKINS.items():
+            self.skin_choice.addItem(label, key)
+        form.addRow("Buddy's skin", self.skin_choice)
+        self.topper_choice = QComboBox()
+        for key, (label, _draw) in character.TOPPERS.items():
+            self.topper_choice.addItem(label, key)
+        form.addRow("Buddy's topper", self.topper_choice)
         self.poll = self._spin(5, 10, " s")
         form.addRow("Check CPU, RAM and battery every", self.poll)
         self.slow = self._spin(1, 30, " min")
@@ -195,7 +209,15 @@ class SettingsDialog(QDialog):
             self.chattiness.addItem(label, value)
         form = QFormLayout()
         form.addRow("How talkative", self.chattiness)
+        self.city = QLineEdit()
+        self.city.setPlaceholderText("leave empty for no weather")
+        form.addRow("Weather city", self.city)
         layout.insertLayout(layout.count() - 1, form)
+        note = QLabel("With a city entered, Buddy sends its name to Open-Meteo and "
+                      "Google News to fetch the weather and headlines.")
+        note.setWordWrap(True)
+        note.setEnabled(False)
+        layout.insertWidget(layout.count() - 1, note)
         return page
 
     def _watch_tab(self) -> QWidget:
@@ -246,9 +268,16 @@ class SettingsDialog(QDialog):
         self.summary_time.setTime(time if time.isValid() else QTime(18, 0))
         index = min(range(len(SCALES)), key=lambda i: abs(SCALES[i] - settings["scale"]))
         self.size_choice.setCurrentIndex(index)
+        skin_index = self.skin_choice.findData(settings["skin"])
+        self.skin_choice.setCurrentIndex(skin_index if skin_index >= 0 else 0)
+        topper_index = self.topper_choice.findData(settings["topper"])
+        self.topper_choice.setCurrentIndex(topper_index if topper_index >= 0 else 0)
         self.poll.setValue(int(settings["poll_seconds"]))
         self.slow.setValue(max(1, int(settings["slow_poll_seconds"] // 60)))
         self.cooldown.setValue(int(settings["alert_cooldown_minutes"]))
+        # "Restore defaults" should not wipe what you typed in.
+        if settings is not DEFAULT_SETTINGS:
+            self.city.setText(settings["weather_city"])
 
     def values(self) -> dict:
         settings = copy.deepcopy(self._original)
@@ -259,11 +288,14 @@ class SettingsDialog(QDialog):
         for key, spin in self.numbers.items():
             settings[key] = spin.value()
         settings["chattiness"] = self.chattiness.currentData()
+        settings["weather_city"] = self.city.text().strip()
         if self._forget_ignored:
             settings["ignored_media_apps"] = []
             settings["ignored_devices"] = []
         settings["daily_summary_time"] = self.summary_time.time().toString("HH:mm")
         settings["scale"] = self.size_choice.currentData()
+        settings["skin"] = self.skin_choice.currentData()
+        settings["topper"] = self.topper_choice.currentData()
         settings["poll_seconds"] = self.poll.value()
         settings["slow_poll_seconds"] = self.slow.value() * 60
         settings["alert_cooldown_minutes"] = self.cooldown.value()

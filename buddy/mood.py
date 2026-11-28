@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from buddy.conditions import CRITICAL, WARNING, Condition, sort_conditions
 from buddy.models import GB, Snapshot
-from buddy.routine import CHORES, Activity
+from buddy.routine import CHORES, HOBBIES, Activity
 
 HAPPY = "happy"
 CONTENT = "content"
@@ -31,7 +31,8 @@ ANIMATIONS = [
     "yawn", "hold_nose", "bloated", "petted", "giggle", "stretch",
     "dangle", "falling", "land_soft", "land_wobble", "land_splat",
     "sweep", "inspect", "listen", "organize", "write", "water", "polish",
-    "karate_ready", "karate_kick", "karate_chop",
+    "karate_ready", "karate_kick", "karate_chop", "photo_aim", "photo_snap",
+    "read", "dance", "juggle", "exercise", "sip", "blow", "paint", "read_news",
 ]
 
 # kind -> (animation, prop, body tint)
@@ -201,6 +202,9 @@ class EmotionEngine:
             if activity.state == "chore":
                 animation, prop = CHORES[activity.chore]
                 return Look(CONTENT, animation, prop)
+            if activity.state == "hobby":
+                animation, prop = HOBBIES[activity.hobby]
+                return Look(HAPPY, animation, prop)
         score = wellness_score(snap, [])
         if streak_days >= PROUD_STREAK_DAYS and score >= 80:
             return Look(PROUD, "proud" if now % 20.0 < 7.0 else "idle", "medal")

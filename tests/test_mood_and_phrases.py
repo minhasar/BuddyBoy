@@ -121,8 +121,8 @@ def test_demo_scenes_trigger_what_they_claim(settings):
         calm = name in ("healthy", "fixed", "charging again", "a healthy week",
                         "time for a break", "plugged in for days", "being petted", "nap time",
                         "a long drop", "you stepped away", "microphone in use", "camera in use",
-                        "new drive plugged in") \
-            or name.startswith(("chore:", "karate:"))
+                        "new drive plugged in", "taking a photo") \
+            or name.startswith(("chore:", "karate:", "hobby:"))
         if calm:
             assert conditions == [], name
         else:

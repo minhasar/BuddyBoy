@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from buddy.mood import ANIMATIONS, SIGNATURES, WARNING_MOODS, Look  # noqa: E402
-from buddy.routine import CHORES  # noqa: E402
+from buddy.routine import CHORES, HOBBIES  # noqa: E402
 from buddy.ui import character  # noqa: E402
 
 LOOKS = [
@@ -44,6 +44,10 @@ LOOKS = [
     ("karate chop", Look("content", "karate_chop", "target_folder")),
 ]+ [(f"chore: {chore}", Look("content", animation, prop))
      for chore, (animation, prop) in CHORES.items()] + [
+] + [(f"hobby: {hobby}", Look("happy", animation, prop))
+     for hobby, (animation, prop) in HOBBIES.items()] + [
+    ("photo: aiming", Look("happy", "photo_aim", "photo_camera")),
+    ("photo: snap", Look("happy", "photo_snap", "photo_camera")),
     ("news: microphone", Look("uneasy", "inspect", "microphone")),
     ("news: camera", Look("uneasy", "inspect", "camera")),
     ("news: new drive", Look("happy", "happy_jump", "usb")),
@@ -57,6 +61,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("output", nargs="?", default="gallery.png")
     parser.add_argument("--time", type=float, default=0.45)
+    parser.add_argument("--skin", default=character.DEFAULT_SKIN, choices=list(character.SKINS))
+    parser.add_argument("--topper", default=character.DEFAULT_TOPPER,
+                        choices=list(character.TOPPERS))
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--only", default="", help="show labels containing one of these (a,b)")
     args = parser.parse_args()
@@ -83,7 +90,7 @@ def main() -> int:
         painter.drawText(QRectF(x, y + character.HEIGHT + 2, cell_w, 18), Qt.AlignCenter, name)
         painter.save()
         painter.translate(x + 5, y)
-        character.paint_buddy(painter, look, args.time)
+        character.paint_buddy(painter, look, args.time, skin=args.skin, topper=args.topper)
         painter.restore()
     painter.end()
     image.save(args.output)

@@ -10,8 +10,8 @@ import math
 from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap,
-                           QRadialGradient)
+from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen,
+                           QPixmap, QRadialGradient)
 
 from buddy.mood import Look
 
@@ -28,6 +28,23 @@ TINTS = {  # highlight, body, outline
     "green": ("#E2F5B5", "#A8D267", "#587A2C"),
     "cold": ("#E1EEFF", "#9DC1EE", "#3D6497"),
 }
+
+# Buddy's everyday colour, picked in Settings. Only used while nothing is wrong
+# with the PC - a health tint above (hot, pale, ...) always takes over instead,
+# so a sick or overheated Buddy looks the same no matter which skin is chosen.
+SKINS = {  # key -> label, (highlight, body, outline)
+    "classic": ("Classic (mint)", TINTS["normal"]),
+    "ocean": ("Ocean (blue)", ("#C9E6FF", "#5FA8E0", "#1F4E78")),
+    "berry": ("Berry (purple)", ("#F0D9FF", "#B07CD9", "#5A3B82")),
+    "sunset": ("Sunset (orange)", ("#FFE3C2", "#F5A35C", "#9A4E1E")),
+    "charcoal": ("Charcoal (grey)", ("#E6E8EA", "#8C949B", "#3A4047")),
+    "gold": ("Honey (gold)", ("#FFF3C2", "#F2C94C", "#8A6D1A")),
+}
+DEFAULT_SKIN = "classic"
+
+
+def skin_colors(skin: str) -> tuple[str, str, str]:
+    return SKINS.get(skin, SKINS[DEFAULT_SKIN])[1]
 
 INK = QColor("#24343A")
 CHEEK = QColor(255, 122, 140, 120)
@@ -288,6 +305,92 @@ def pose_for(animation: str, mood: str, t: float) -> Pose:
             mouth="scream", left_hand=(-45, 17),
             right_hand=(34 + 31 * swing, -53 + 67 * swing), effects=("hiyah", "impact", "slash"))
 
+    # -- taking a screenshot --------------------------------------------------
+
+    if animation == "photo_aim":
+        steady = s(t * 5)
+        return replace(
+            base, tilt=-4 + steady * 1.2, sy=1.0 + 0.01 * steady, eyes="open", mouth="smile",
+            brows=None, droop=0.0, left_hand=(-23, 19), right_hand=(31, 17),
+            left_foot=(-23, 0), right_foot=(23, 0), effects=("countdown",))
+
+    if animation == "photo_snap":
+        if t < 0.55:  # the shutter fires
+            kick = max(0.0, 1 - t / 0.55)
+            return replace(
+                base, dx=-5 * kick, tilt=-9 * kick, sy=1.0 - 0.07 * kick, eyes="happy",
+                mouth="grin", brows=None, droop=0.0, left_hand=(-23, 19), right_hand=(31, 17),
+                effects=("flash",))
+        return replace(  # lower the camera and admire the result
+            base, tilt=s(t * 3) * 3, sy=1.0 + 0.02 * s(t * 4), eyes="happy", mouth="grin",
+            brows=None, droop=0.0, left_hand=(-27, 28), right_hand=(25, 28),
+            effects=("photo", "sparkles"))
+
+    # -- hobbies --------------------------------------------------------------
+
+    if animation == "read":
+        turning = (t % 5.0) > 4.4
+        return replace(
+            base, tilt=s(t * 0.9) * 2, eyes="happy" if (t % 9.0) > 7.6 else "half",
+            mouth="smile", brows=None, droop=0.15, left_hand=(-28, 31),
+            right_hand=(28 - (22 if turning else 0), 31 - (12 if turning else 0)))
+
+    if animation == "dance":
+        beat = s(t * 6.0)
+        return replace(
+            base, tilt=beat * 13, dx=beat * 8, dy=-abs(s(t * 6.0)) * 9, sy=1.0 + 0.05 * abs(beat),
+            eyes="happy", mouth="grin", brows=None, droop=0.0,
+            left_hand=(-52, -8 - beat * 28), right_hand=(52, -8 + beat * 28),
+            left_foot=(-19, -max(0.0, beat) * 11), right_foot=(19, -max(0.0, -beat) * 11),
+            effects=("notes",))
+
+    if animation == "juggle":
+        toss = s(t * 7.0)
+        return replace(
+            base, tilt=s(t * 3.5) * 3, eyes="open", mouth="smile" if toss > 0 else "o",
+            mouth_open=0.7, brows=None, droop=0.1, left_hand=(-47, 5 + toss * 9),
+            right_hand=(47, 5 - toss * 9))
+
+    if animation == "exercise":
+        lift = (s(t * 3.2) + 1) / 2
+        return replace(
+            base, sy=0.94 + 0.1 * lift, sx=1.05 - 0.06 * lift,
+            eyes="squint" if lift > 0.72 else "open",
+            mouth="grimace" if lift > 0.6 else "flat", brows="angry", droop=0.2,
+            left_hand=(-52, 22 - 56 * lift), right_hand=(52, 22 - 56 * lift),
+            left_foot=(-24, 0), right_foot=(24, 0), effects=("sweat1",))
+
+    if animation == "sip":
+        phase = t % 4.5
+        drinking = 1.6 < phase < 3.1
+        return replace(
+            base, tilt=-5 if drinking else s(t) * 2, eyes="closed" if drinking else "happy",
+            mouth="o" if drinking else "smile", mouth_open=0.5, brows=None, droop=0.25,
+            left_hand=(-44, 24), right_hand=(13, 17) if drinking else (40, 27))
+
+    if animation == "blow":
+        puff = (t % 2.6) < 1.5
+        return replace(
+            base, tilt=5, sy=1.03 if puff else 1.0, eyes="happy" if puff else "open",
+            mouth="o" if puff else "smile", mouth_open=0.8, brows=None,
+            cheeks="puffed" if puff else "rosy", droop=0.05, left_hand=(-46, 22),
+            right_hand=(36, 15))
+
+    if animation == "paint":
+        stroke = s(t * 5.2)
+        admiring = (t % 8.0) > 6.6
+        return replace(
+            base, dx=-7, tilt=-5 if admiring else stroke * 3, eyes="happy" if admiring else "open",
+            mouth="grin" if admiring else "smile", brows=None, droop=0.05, left_hand=(-45, 18),
+            right_hand=(44, 12) if admiring else (52 + stroke * 7, -5 + math.cos(t * 3.1) * 15),
+            effects=("sparkles",) if admiring else ())
+
+    if animation == "read_news":
+        return replace(
+            base, tilt=s(t * 1.1) * 3, eyes="open" if (t % 6.0) > 4.6 else "half",
+            mouth="o" if (t % 6.0) > 4.6 else "flat", mouth_open=0.6, brows=None, droop=0.15,
+            left_hand=(-33, 30), right_hand=(33, 30))
+
     # -- chores -------------------------------------------------------------
 
     if animation == "sweep":
@@ -453,6 +556,149 @@ def _sprout(p: QPainter, droop: float) -> None:
         p.setBrush(QColor("#8FCF5B" if droop < 0.7 else "#B7C46A"))
         p.drawPath(leaf)
         p.restore()
+
+
+# -- toppers: what sits on Buddy's head, chosen in Settings like a costume ----------
+# Each one keeps its own colours regardless of skin, the way the sprout is always
+# green, and all respond to `droop` (0 perky, 1 wilted/sad) the same way the
+# sprout wilts, so moods still read the same whichever one is picked.
+
+def _topper_cat_ears(p: QPainter, droop: float) -> None:
+    droop = max(0.0, min(1.0, droop))
+    fold = droop * 0.6  # a sad or sick cat flattens its ears back
+    for side in (-1, 1):
+        base = QPointF(side * 15, -35)
+        tip = QPointF(side * (27 - 9 * fold), -37 - 22 * (1 - fold))
+        inner = QPointF(side * 8, -34)
+        ear = QPainterPath(base)
+        ear.lineTo(tip)
+        ear.lineTo(inner)
+        ear.closeSubpath()
+        p.setPen(_pen("#8A5A3C", 1.6))
+        p.setBrush(QColor("#A9714B"))
+        p.drawPath(ear)
+        pad = QPainterPath(QPointF(side * 12.5, -35))
+        pad.lineTo(QPointF(side * (23 - 7 * fold), -37 - 15 * (1 - fold)))
+        pad.lineTo(QPointF(side * 9, -34.5))
+        pad.closeSubpath()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#F3BFCB"))
+        p.drawPath(pad)
+
+
+def _topper_flower(p: QPainter, droop: float) -> None:
+    droop = max(0.0, min(1.0, droop))
+    tip = (3 + 21 * droop, -58 + 18 * droop)
+    p.setPen(_pen("#3E8B45", 3.2))
+    p.setBrush(Qt.NoBrush)
+    _curve(p, (0, -40), (-2 + 6 * droop, -56 - 4 * droop), tip)
+    petal = QColor("#FF8FB3" if droop < 0.7 else "#D9A7BD")
+    for i in range(6):
+        p.save()
+        p.translate(*tip)
+        p.rotate(i * 60)
+        p.setPen(_pen("#C94F79" if droop < 0.7 else "#A9798D", 1.0))
+        p.setBrush(petal)
+        p.drawEllipse(QRectF(-4, -10, 8, 9))
+        p.restore()
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#FFD54A"))
+    p.drawEllipse(QPointF(*tip), 5, 5)
+
+
+def _topper_antenna(p: QPainter, droop: float) -> None:
+    droop = max(0.0, min(1.0, droop))
+    tip = (10 * droop, -66 + 14 * droop)
+    p.setPen(_pen("#6B7780", 3.0))
+    p.setBrush(Qt.NoBrush)
+    _curve(p, (0, -40), (2 * droop, -58), tip)
+    p.setPen(_pen("#46525C", 1.2))
+    p.setBrush(QColor("#4CE0FF" if droop < 0.6 else "#9BBFC7"))
+    p.drawEllipse(QPointF(*tip), 6, 6)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(255, 255, 255, 200))
+    p.drawEllipse(QPointF(tip[0] - 1.6, tip[1] - 1.6), 2, 2)
+
+
+def _topper_bow(p: QPainter, droop: float) -> None:
+    droop = max(0.0, min(1.0, droop))
+    p.save()
+    p.translate(0, -40 + 4 * droop)
+    p.rotate(-12 * droop)
+    for side in (-1, 1):
+        loop = QPainterPath(QPointF(0, 0))
+        loop.cubicTo(side * 2, -10, side * 16, -12, side * 17, 0)
+        loop.cubicTo(side * 16, 10, side * 2, 8, 0, 0)
+        p.setPen(_pen("#B5495B", 1.6))
+        p.setBrush(QColor("#FF7A96"))
+        p.drawPath(loop)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#B5495B"))
+    p.drawEllipse(QPointF(0, 0), 4, 4)
+    p.restore()
+
+
+def _topper_wings(p: QPainter, droop: float) -> None:
+    droop = max(0.0, min(1.0, droop))
+    spread = 1.0 - droop * 0.7  # tired wings droop and fold in
+    # Drawn before the body fill, like every other topper, so the anchor has
+    # to sit above the body's own silhouette or it gets painted over.
+    for side in (-1, 1):
+        p.save()
+        p.translate(side * 23, -38)
+        p.rotate(side * -34 * spread)
+        wing = QPainterPath(QPointF(0, 0))
+        wing.cubicTo(side * 20, -12, side * 29, 0, side * 21, 19)
+        wing.cubicTo(side * 11, 13, side * 3, 7, 0, 0)
+        p.setPen(_pen("#C9CBE5", 1.4))
+        p.setBrush(QColor(255, 255, 255, 235))
+        p.drawPath(wing)
+        p.setPen(_pen("#D9DCF2", 1.0))
+        p.drawLine(QPointF(side * 4, 2), QPointF(side * 17, 14))
+        p.drawLine(QPointF(side * 8, -4), QPointF(side * 23, 2))
+        p.restore()
+
+
+def _topper_star(p: QPainter, droop: float) -> None:
+    droop = max(0.0, min(1.0, droop))
+    tip = (4 * droop, -56 + 10 * droop)
+    p.setPen(_pen("#8A6D1A", 2.6))
+    p.setBrush(Qt.NoBrush)
+    _curve(p, (0, -40), (2 * droop, -50), tip)
+    _star(p, tip[0], tip[1], 9, "#FFD54A" if droop < 0.7 else "#D8BD73")
+
+
+def _topper_tophat(p: QPainter, droop: float) -> None:
+    droop = max(0.0, min(1.0, droop))
+    p.save()
+    p.translate(0, -40)
+    p.rotate(-18 * droop)
+    p.setPen(_pen("#2A2A2E", 1.6))
+    p.setBrush(QColor("#343438"))
+    p.drawRect(QRectF(-10, -22, 20, 20))
+    p.drawRoundedRect(QRectF(-16, -3, 32, 6), 3, 3)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#B5495B"))
+    p.drawRect(QRectF(-10, -9, 20, 4))
+    p.restore()
+
+
+# key -> (label, drawing function)
+TOPPERS = {
+    "sprout": ("Sprout", _sprout),
+    "cat_ears": ("Cat ears", _topper_cat_ears),
+    "flower": ("Flower", _topper_flower),
+    "antenna": ("Antenna", _topper_antenna),
+    "bow": ("Bow", _topper_bow),
+    "wings": ("Wings", _topper_wings),
+    "star": ("Star", _topper_star),
+    "tophat": ("Top hat", _topper_tophat),
+}
+DEFAULT_TOPPER = "sprout"
+
+
+def draw_topper(p: QPainter, topper: str, droop: float) -> None:
+    TOPPERS.get(topper, TOPPERS[DEFAULT_TOPPER])[1](p, droop)
 
 
 def _foot(p: QPainter, offset, colors) -> None:
@@ -1107,7 +1353,282 @@ def _held_cloth(p: QPainter, pose: Pose, t: float) -> None:
     p.drawPath(path)
 
 
+def _held_photo_camera(p: QPainter, pose: Pose, t: float) -> None:
+    """Held between both hands: eyes peeking over while aiming, lower afterwards."""
+    (lx, ly), (rx, ry) = pose.left_hand, pose.right_hand
+    x, y = (lx + rx) / 2, (ly + ry) / 2 - 6
+    p.setPen(_pen("#1F2B31", 2.2))
+    p.setBrush(QColor("#3C4B54"))
+    # viewfinder hump, centred so it sits between the eyes
+    p.drawRoundedRect(QRectF(x - 11, y - 20, 15, 9), 3, 3)
+    p.setBrush(QColor("#E5484D"))
+    p.drawRoundedRect(QRectF(x + 12, y - 19, 10, 6), 2, 2)  # shutter button
+    p.setBrush(QColor("#56707E"))
+    p.drawRoundedRect(QRectF(x - 26, y - 14, 52, 33), 7, 7)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#C6D0D6"))
+    p.drawRect(QRectF(x - 24, y - 9, 48, 5))
+    p.setPen(_pen("#1F2B31", 2))
+    p.setBrush(QColor("#C6D0D6"))
+    _ellipse(p, x + 2, y + 4, 13.5, 13.5)
+    p.setBrush(QColor("#233A55"))
+    _ellipse(p, x + 2, y + 4, 9, 9)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(255, 255, 255, 215))
+    glint = math.sin(t * 6) * 1.2
+    _ellipse(p, x - 1 + glint, y + 1, 2.8, 2.8)
+    p.setBrush(QColor("#FFF3B0"))
+    p.drawRoundedRect(QRectF(x - 22, y - 11, 9, 7), 2, 2)  # flash
+    for hand in ((lx, ly), (rx, ry)):  # fingers wrapped around the sides
+        p.setPen(_pen("#2C7565", 1.8))
+        p.setBrush(QColor("#6FD3B6"))
+        _ellipse(p, hand[0], hand[1], 5.4, 5.4)
+
+
+def _photo_flash(p: QPainter, t: float, cx: float) -> None:
+    fade = max(0.0, 1 - t / 0.5)
+    if fade <= 0:
+        return
+    x, y = cx - 14, GROUND - 42  # the camera's flash window
+    glow = QRadialGradient(QPointF(x, y), 95)
+    glow.setColorAt(0.0, QColor(255, 255, 255, int(235 * fade)))
+    glow.setColorAt(0.5, QColor(255, 250, 215, int(150 * fade)))
+    glow.setColorAt(1.0, QColor(255, 250, 215, 0))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(glow))
+    _ellipse(p, x, y, 95, 95)
+    p.save()
+    p.setOpacity(p.opacity() * fade)  # fades the star's outline along with its fill
+    _star(p, x, y, 20 + 46 * (1 - fade), "#FFF496", points=8, inner=0.28)
+    p.restore()
+
+
+def _photo_print(p: QPainter, t: float) -> None:
+    """The print slides out and is held up."""
+    out = min(1.0, max(0.0, (t - 0.55) / 0.6))
+    x = 150 + 37 * out
+    y = GROUND - 40 - 48 * out + math.sin(t * 3) * 2 * out
+    p.save()
+    p.translate(x, y)
+    p.rotate(-4 + 15 * out)
+    p.setPen(_pen("#5D727D", 1.6))
+    p.setBrush(WHITE)
+    p.drawRoundedRect(QRectF(-19, -22, 38, 44), 3, 3)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#9FD4FF"))
+    p.drawRect(QRectF(-15, -18, 30, 29))
+    p.setBrush(QColor("#FFD54A"))
+    _ellipse(p, 7, -10, 5, 5)
+    for color, left, peak, right in (("#5FB36B", -15, -5, 6), ("#4A9A58", -4, 7, 15)):
+        hill = QPainterPath(QPointF(left, 11))
+        hill.lineTo(peak, -3)
+        hill.lineTo(right, 11)
+        p.setBrush(QColor(color))
+        p.drawPath(hill)
+    p.restore()
+
+
+# -- hobbies ------------------------------------------------------------------
+
+def _held_book(p: QPainter, pose: Pose, t: float) -> None:
+    for side in (-1, 1):
+        page = QPainterPath(QPointF(0, 22))
+        page.quadTo(side * 14, 15, side * 30, 20)
+        page.lineTo(side * 30, 43)
+        page.quadTo(side * 14, 39, 0, 46)
+        page.closeSubpath()
+        p.setPen(_pen("#2F5D8A", 2.4))
+        p.setBrush(QColor("#FFFDF4"))
+        p.drawPath(page)
+        p.setPen(_pen("#9AA9B4", 1.2))
+        for line in range(3):
+            y = 27 + line * 5
+            p.drawLine(QPointF(side * 6, y), QPointF(side * 24, y - 2))
+    if (t % 5.0) > 4.4:  # a page in mid-turn
+        q = ((t % 5.0) - 4.4) / 0.6
+        x = 28 - 56 * q
+        flip = QPainterPath(QPointF(0, 22))
+        flip.quadTo(x * 0.5, 8, x, 18)
+        flip.lineTo(x * 0.9, 38)
+        flip.quadTo(x * 0.4, 32, 0, 46)
+        p.setPen(_pen("#9AA9B4", 1.4))
+        p.setBrush(WHITE)
+        p.drawPath(flip)
+    for hand in (pose.left_hand, pose.right_hand):
+        p.setPen(_pen("#2C7565", 1.8))
+        p.setBrush(QColor("#6FD3B6"))
+        _ellipse(p, hand[0], hand[1], 5, 5)
+
+
+def _held_newspaper(p: QPainter, pose: Pose, t: float) -> None:
+    p.setPen(_pen("#5D6B73", 2))
+    p.setBrush(QColor("#F3F1E8"))
+    p.drawRoundedRect(QRectF(-34, 21, 68, 30), 2, 2)
+    p.drawLine(QPointF(0, 22), QPointF(0, 50))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#38474F"))
+    p.drawRect(QRectF(-29, 25, 24, 4))
+    p.setBrush(QColor("#FFC83D"))
+    _ellipse(p, 11, 31, 5, 5)
+    p.setBrush(QColor("#9DC1EE"))
+    for x, y, r in ((18, 34, 5), (23, 32, 4.5), (25, 36, 4)):
+        _ellipse(p, x, y, r, r * 0.75)
+    p.setPen(_pen("#9AA2A6", 1.3))
+    for line in range(3):
+        y = 34 + line * 5
+        p.drawLine(QPointF(-29, y), QPointF(-6, y))
+        p.drawLine(QPointF(6, y + 7), QPointF(28, y + 7)) if line < 2 else None
+    for hand in (pose.left_hand, pose.right_hand):
+        p.setPen(_pen("#2C7565", 1.8))
+        p.setBrush(QColor("#6FD3B6"))
+        _ellipse(p, hand[0], hand[1], 5.2, 5.2)
+
+
+def _held_dumbbells(p: QPainter, pose: Pose, t: float) -> None:
+    for x, y in (pose.left_hand, pose.right_hand):
+        p.setPen(_pen("#4D5A62", 4))
+        p.drawLine(QPointF(x - 13, y), QPointF(x + 13, y))
+        p.setPen(_pen("#263238", 1.8))
+        p.setBrush(QColor("#6B7A83"))
+        for dx in (-17, 11):
+            p.drawRoundedRect(QRectF(x + dx, y - 10, 6, 20), 2.5, 2.5)
+        p.setPen(_pen("#2C7565", 1.8))
+        p.setBrush(QColor("#6FD3B6"))
+        _ellipse(p, x, y, 5, 5)
+
+
+def _held_teacup(p: QPainter, pose: Pose, t: float) -> None:
+    x, y = pose.right_hand
+    x -= 6
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pen("#B5495B", 3))
+    p.drawArc(QRectF(x + 6, y - 10, 11, 11), -100 * 16, 200 * 16)
+    cup = QPainterPath(QPointF(x - 11, y - 13))
+    cup.lineTo(x + 11, y - 13)
+    cup.quadTo(x + 10, y + 5, x, y + 5)
+    cup.quadTo(x - 10, y + 5, x - 11, y - 13)
+    p.setPen(_pen("#B5495B", 2))
+    p.setBrush(QColor("#FF8A9B"))
+    p.drawPath(cup)
+    p.setBrush(Qt.NoBrush)
+    for i, offset in enumerate((-4, 5)):
+        rise = (t * 9 + i * 5) % 14
+        path = QPainterPath(QPointF(x + offset, y - 16 - rise * 0.5))
+        path.cubicTo(x + offset + 5, y - 22 - rise, x + offset - 5, y - 27 - rise,
+                     x + offset, y - 32 - rise)
+        p.strokePath(path, _pen(QColor(140, 160, 170, int(210 - rise * 11)), 2))
+
+
+def _held_wand(p: QPainter, pose: Pose, t: float) -> None:
+    x, y = pose.right_hand
+    p.setPen(_pen("#7A4FB5", 3.2))
+    p.drawLine(QPointF(x, y), QPointF(x - 9, y - 1))
+    p.setBrush(QColor(180, 225, 255, 70))
+    p.drawEllipse(QPointF(x - 15, y - 1), 6.5, 8)
+
+
+def _held_brush(p: QPainter, pose: Pose, t: float) -> None:
+    x, y = pose.right_hand
+    p.setPen(_pen("#8A5A33", 3.4))
+    p.drawLine(QPointF(x - 4, y + 4), QPointF(x + 13, y - 8))
+    tip = ("#E5484D", "#4A86C5", "#F1C40F", "#4CBB6C")[int(t / 1.7) % 4]
+    p.setPen(_pen(tip, 6.5))
+    p.drawLine(QPointF(x + 14, y - 9), QPointF(x + 17, y - 11))
+
+
+def _beret(p: QPainter) -> None:
+    p.save()
+    p.translate(-14, -36)
+    p.rotate(-18)
+    p.setPen(_pen("#7E1F2B", 1.8))
+    p.setBrush(QColor("#C0394B"))
+    _ellipse(p, 0, 0, 25, 11)
+    p.drawLine(QPointF(0, -11), QPointF(2, -17))
+    p.restore()
+
+
+def _prop_speaker(p: QPainter, t: float) -> None:
+    pulse = 1 + 0.12 * abs(math.sin(t * 6))
+    p.setPen(_pen("#2D2F45", 2))
+    p.setBrush(QColor("#5C5F85"))
+    p.drawRoundedRect(QRectF(180, GROUND - 36, 32, 34), 6, 6)
+    p.setBrush(QColor("#C9CBE5"))
+    _ellipse(p, 196, GROUND - 14, 9 * pulse, 9 * pulse)
+    _ellipse(p, 196, GROUND - 29, 3.5 * pulse, 3.5 * pulse)
+
+
+def _prop_balls(p: QPainter, t: float) -> None:
+    for i, color in enumerate(("#E5484D", "#4A86C5", "#F1C40F")):
+        q = (t * 0.9 + i / 3) % 2.0  # first half: left to right, then back
+        along = q if q < 1 else 2 - q
+        x = CENTER_X - 47 + 94 * along
+        y = GROUND - 55 - math.sin(math.pi * along) * (95 if q < 1 else 62)
+        p.setPen(_pen(QColor(color).darker(140), 1.8))
+        p.setBrush(QColor(color))
+        _ellipse(p, x, y, 8, 8)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 170))
+        _ellipse(p, x - 2.5, y - 2.5, 2.4, 2.4)
+
+
+def _prop_bubbles(p: QPainter, t: float) -> None:
+    for i in range(6):
+        q = (t * 0.34 + i / 6) % 1.0
+        x = CENTER_X + 26 + q * 72 + math.sin(q * 11 + i * 2) * 8
+        y = GROUND - 38 - q * 96 + math.cos(q * 9 + i) * 6
+        r = 3.5 + 8 * q + (i % 3)
+        alpha = int(235 * min(1.0, (1 - q) * 2.5))
+        p.setPen(_pen(QColor(74, 134, 197, alpha), 1.5))
+        p.setBrush(QColor(190, 230, 255, alpha // 3))
+        _ellipse(p, x, y, r, r)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, alpha))
+        _ellipse(p, x - r * 0.35, y - r * 0.35, r * 0.22, r * 0.22)
+
+
+EASEL_CANVAS = QRectF(164, GROUND - 82, 52, 39)
+
+
+def _prop_easel(p: QPainter, t: float, art: QImage | None = None) -> None:
+    """The canvas shows the picture that is really being painted, filling in."""
+    p.setPen(_pen("#8A5A33", 3.4))
+    for foot_x in (170, 210):
+        p.drawLine(QPointF(190, GROUND - 92), QPointF(foot_x, GROUND))
+    p.drawLine(QPointF(190, GROUND - 40), QPointF(200, GROUND - 4))
+    p.setPen(_pen("#5D4326", 2.2))
+    p.setBrush(WHITE)
+    p.drawRect(EASEL_CANVAS)
+    progress = min(1.0, t / 19.0)
+    inner = EASEL_CANVAS.adjusted(2, 2, -2, -2)
+    p.save()
+    reveal = QPainterPath()
+    strips = 6
+    for strip in range(strips):  # filled in zig-zag brush strokes
+        share = min(1.0, max(0.0, progress * strips - strip))
+        width = inner.width() * share
+        left = inner.left() if strip % 2 == 0 else inner.right() - width
+        reveal.addRect(QRectF(left, inner.top() + strip * inner.height() / strips,
+                              width, inner.height() / strips + 0.6))
+    p.setClipPath(reveal)
+    if art is not None and not art.isNull():
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawImage(inner, art)
+    else:  # a stand-in picture
+        p.fillRect(inner, QColor("#9FD4FF"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FFD54A"))
+        _ellipse(p, 203, inner.top() + 9, 6, 6)
+        p.setBrush(QColor("#5FB36B"))
+        _ellipse(p, 180, inner.bottom() + 4, 22, 16)
+        _ellipse(p, 207, inner.bottom() + 6, 20, 14)
+    p.restore()
+    p.setPen(_pen("#8A5A33", 4))
+    p.drawLine(QPointF(160, GROUND - 40), QPointF(219, GROUND - 40))
+
+
 PROPS = {
+    "speaker": _prop_speaker, "balls": _prop_balls, "wand": _prop_bubbles,
+    "easel": _prop_easel,
     "bin": _prop_bin, "drive": _prop_drive, "thermometer": _prop_thermometer,
     "clock": _prop_clock, "battery": _prop_battery, "wifi": _prop_wifi,
     "windows": _prop_windows, "full_battery": _prop_full_battery,
@@ -1126,6 +1647,9 @@ HELD = {
     "broom": _held_broom, "magnifier": _held_magnifier, "stethoscope": _held_stethoscope,
     "blocks": _held_block, "thermo_check": _held_clipboard, "battery_check": _held_clipboard,
     "watering_can": _held_watering_can, "cloth": _held_cloth,
+    "photo_camera": _held_photo_camera, "book": _held_book, "newspaper": _held_newspaper,
+    "dumbbells": _held_dumbbells, "teacup": _held_teacup, "wand": _held_wand,
+    "easel": _held_brush,
 }
 
 WORN = {"bandage", "medal"}  # props that stay on Buddy while they tumble about
@@ -1158,6 +1682,20 @@ def _effects(p: QPainter, effects, t: float, cx: float, head: float) -> None:
                 x = cx + side * (52 + spread * 14)
                 for dx, dy, r in ((0, 0, 5.5), (side * 8, -3, 4), (side * 2, -7, 3)):
                     _ellipse(p, x + dx, GROUND - 5 + dy, r * (1 - spread * 0.4), r * (1 - spread * 0.4))
+        elif effect == "notes":
+            # drawn as shapes: music symbols would pull in extra fonts
+            for i, offset in enumerate((-72, 58, -50, 44)):
+                q = (t * 0.7 + i * 0.25) % 1.0
+                x = cx + offset + math.sin(q * 8 + i) * 6
+                y = head + 36 - q * 58
+                color = QColor(("#7A4FB5", "#D7457A", "#2F7E9E", "#E08A1E")[i])
+                color.setAlpha(int(255 * min(1.0, (1 - q) * 2)))
+                p.setPen(_pen(color, 2.4))
+                p.drawLine(QPointF(x + 4, y), QPointF(x + 4, y - 15))
+                p.drawLine(QPointF(x + 4, y - 15), QPointF(x + 11, y - 11))
+                p.setPen(Qt.NoPen)
+                p.setBrush(color)
+                _ellipse(p, x, y, 5, 3.8)
         elif effect == "speed":
             p.setPen(_pen(QColor(110, 135, 150, 200), 2.6))
             for i, offset in enumerate((-34, -13, 12, 33)):
@@ -1250,15 +1788,18 @@ def _impact(p: QPainter, t: float, slash: bool) -> None:
 
 def paint_buddy(p: QPainter, look: Look, t: float, facing: int = 0,
                 gaze: tuple[float, float] = (0.0, 0.0), mirror: bool = False,
-                badges: tuple[str, ...] = ()) -> None:
+                badges: tuple[str, ...] = (), art: QImage | None = None,
+                skin: str = DEFAULT_SKIN, topper: str = DEFAULT_TOPPER) -> None:
     """Draw one frame.
 
     `facing` (-1, 0, 1) turns the face while walking, `gaze` (each -1 to 1)
-    aims the eyes, `mirror` flips the whole scene to act toward the left, and
-    `badges` names devices ("camera", "microphone") that are in use.
+    aims the eyes, `mirror` flips the whole scene to act toward the left,
+    `badges` names devices ("camera", "microphone") that are in use, `skin`
+    is Buddy's everyday colour (a health tint below overrides it when active),
+    and `topper` is what sits on Buddy's head (sprout, cat ears, a bow, ...).
     """
     pose = pose_for(look.animation, look.mood, t)
-    colors = TINTS.get(look.tint, TINTS["normal"])
+    colors = skin_colors(skin) if look.tint == "normal" else TINTS.get(look.tint, TINTS["normal"])
     p.setRenderHint(QPainter.Antialiasing, True)
     p.save()
     if mirror:
@@ -1277,7 +1818,10 @@ def paint_buddy(p: QPainter, look: Look, t: float, facing: int = 0,
         p.setBrush(QColor(0, 0, 0, int(55 * (1 - height / 60))))
         _ellipse(p, CENTER_X + pose.dx, GROUND, shadow, 5)
 
-    if look.prop in PROPS and look.prop != "windows":
+    # Some things are juggled or blown in front of Buddy, so they are drawn last.
+    if look.prop == "easel":
+        _prop_easel(p, t, art)
+    elif look.prop in PROPS and look.prop not in ("windows", "balls", "wand"):
         PROPS[look.prop](p, t)
 
     p.save()
@@ -1289,7 +1833,7 @@ def paint_buddy(p: QPainter, look: Look, t: float, facing: int = 0,
     p.scale(pose.sx, pose.sy)
     p.translate(0, BODY_Y)
 
-    _sprout(p, pose.droop)
+    draw_topper(p, topper, pose.droop)
 
     gradient = QRadialGradient(QPointF(-14, -18), 78)
     gradient.setColorAt(0.0, QColor(colors[0]))
@@ -1319,6 +1863,8 @@ def paint_buddy(p: QPainter, look: Look, t: float, facing: int = 0,
 
     if look.animation in KARATE:
         _headband(p, t)
+    if look.animation == "paint":
+        _beret(p)
     if look.prop == "bandage":
         _bandage(p)
         p.setPen(_pen("#8FA7C4", 1.8))  # dark circles under tired eyes
@@ -1345,30 +1891,41 @@ def paint_buddy(p: QPainter, look: Look, t: float, facing: int = 0,
         _ellipse(p, foot.x() + 3, foot.y(), 9, 13)
     p.restore()
 
-    if look.prop == "windows":
-        PROPS["windows"](p, t)
+    if look.prop in ("windows", "balls", "wand"):
+        PROPS[look.prop](p, t)
     head = GROUND + pose.dy + (BODY_Y - 42) * pose.sy
     _effects(p, pose.effects, t, CENTER_X + pose.dx, head)
     if "impact" in pose.effects:
         _impact(p, t, "slash" in pose.effects)
     p.restore()  # end of mirroring: lettering must read the right way round
+    if "photo" in pose.effects:
+        _photo_print(p, t)
+    if "flash" in pose.effects:
+        _photo_flash(p, t, CENTER_X)
+        _text(p, CENTER_X - 30, 36 - t * 12, "CLICK!", 21, "#2C4A63")
+    if "countdown" in pose.effects and t < 1.9:
+        number = str(3 - min(2, int(t / 0.633)))
+        size = 30 - (t % 0.633) * 14
+        _text(p, CENTER_X - size * 0.28, 40, number, size, "#C0182B")
     if badges:
         _badges(p, badges, t)
     if "hiyah" in pose.effects:
         _text(p, CENTER_X - 36, 36 - math.sin(t * 9) * 3, "HI-YAH!", 21, "#C0182B")
 
 
-def render(look: Look, t: float, scale: float = 1.0) -> QPixmap:
+def render(look: Look, t: float, scale: float = 1.0, skin: str = DEFAULT_SKIN,
+          topper: str = DEFAULT_TOPPER) -> QPixmap:
     pixmap = QPixmap(int(WIDTH * scale), int(HEIGHT * scale))
     pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
     painter.scale(scale, scale)
-    paint_buddy(painter, look, t)
+    paint_buddy(painter, look, t, skin=skin, topper=topper)
     painter.end()
     return pixmap
 
 
-def head_icon(mood: str = "content", tint: str = "normal", size: int = 64) -> QPixmap:
+def head_icon(mood: str = "content", tint: str = "normal", size: int = 64,
+             skin: str = DEFAULT_SKIN, topper: str = DEFAULT_TOPPER) -> QPixmap:
     """A close-up for the tray and window icons."""
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.transparent)
@@ -1377,9 +1934,9 @@ def head_icon(mood: str = "content", tint: str = "normal", size: int = 64) -> QP
     p.scale(size / 100, size / 100)
     p.translate(50, 56)
     p.scale(1.04, 1.0)
-    colors = TINTS.get(tint, TINTS["normal"])
+    colors = skin_colors(skin) if tint == "normal" else TINTS.get(tint, TINTS["normal"])
     eyes, mouth, brows, droop = FACES.get(mood, FACES["content"])
-    _sprout(p, droop * 0.6)
+    draw_topper(p, topper, droop * 0.6)
     p.setPen(_pen(colors[2], 4))
     p.setBrush(QColor(colors[1]))
     p.drawPath(_body_path(1.0))

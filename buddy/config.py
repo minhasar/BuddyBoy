@@ -60,6 +60,14 @@ DEFAULT_SETTINGS: dict = {
     "frozen_after_seconds": 8,  # on top of the ~5 s Windows takes to call it hung
     "ignored_media_apps": [],
     "ignored_devices": [],
+    "screenshot_folder": "",  # empty means Pictures\Buddy Screenshots
+    "hobbies": True,
+    "painting": True,
+    "paintings_per_day": 3,
+    "paintings_folder": "",  # empty means Pictures\Buddy Paintings
+    "weather_city": "",  # empty means no weather and no internet use for it
+    "skin": "classic",  # a key from buddy.ui.character.SKINS
+    "topper": "sprout",  # a key from buddy.ui.character.TOPPERS
 }
 
 DEFAULT_STATE: dict = {
@@ -70,6 +78,7 @@ DEFAULT_STATE: dict = {
     "today": {"date": "", "warnings": {}, "observed_seconds": 0},
     "streak_days": 0,
     "summary_shown_date": "",
+    "paintings": {"date": "", "count": 0},
     "battery_care": {"since": 0, "last_seen": 0, "unplugged_since": 0, "last_nudge": 0},
 }
 

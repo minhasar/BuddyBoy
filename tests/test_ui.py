@@ -129,8 +129,9 @@ def test_demo_tour_speaks_and_celebrates(controller):
     assert "17%" in said["low battery"]
     assert "Chrome" in said["a memory hog"] and "5.8 GB" in said["a memory hog"]
     assert all(said[name] for name, _ in SCENES if name not in
-               ("healthy", "a healthy week", "nap time", "a long drop", "you stepped away",
-                "fixed"))
+               ("healthy", "a healthy week", "nap time", "a long drop", "taking a photo",
+                "you stepped away", "fixed"))
+    assert "Demo City" in said["hobby: weather news"]
     assert c.history.state["today"] is c.state["today"]
 
 

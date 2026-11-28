@@ -7,6 +7,7 @@ from dataclasses import replace
 from buddy.models import (GB, Battery, BatteryHealth, Culprit, DeviceProblem, Drive, MediaUse,
                           RecycleBin, Snapshot, Temperature, Volume)
 from buddy.nudges import Nudge
+from buddy.weather import Headline, Report
 
 GOOD_HEALTH = BatteryHealth(50000, 46500, 120)
 
@@ -63,8 +64,35 @@ SCENES: list[tuple[str, dict]] = [
     ("camera in use", {"media": (MediaUse("camera", "Zoom"),)}),
     ("new drive plugged in",
      {"volumes": HEALTHY.volumes + (Volume("E:", 3, "HOLIDAY", 64 * GB, 51 * GB, True),)}),
+    ("taking a photo", {}),
+    ("hobby: reading", {}),
+    ("hobby: dancing", {}),
+    ("hobby: juggling", {}),
+    ("hobby: exercise", {}),
+    ("hobby: tea time", {}),
+    ("hobby: bubbles", {}),
+    ("hobby: painting", {}),
+    ("hobby: weather news", {}),
     ("you stepped away", {"idle": 900}),
 ]
+
+DEMO_HOBBIES = {
+    "hobby: reading": "read",
+    "hobby: dancing": "dance",
+    "hobby: juggling": "ball",
+    "hobby: exercise": "exercise",
+    "hobby: tea time": "tea",
+    "hobby: bubbles": "bubbles",
+    "hobby: painting": "paint",
+    "hobby: weather news": "weather",
+}
+
+DEMO_WEATHER = Report(
+    city="Demo City", temperature=31, sky="partly cloudy", high=36, low=27, rain_chance=40,
+    events=("thunderstorms tomorrow",),
+    headlines=(Headline("Pretend storm expected to bring pretend rain", "Demo News",
+                        "https://news.google.com/"),),
+)
 
 DEMO_CHORES = {
     "chore: sweeping": "bin",

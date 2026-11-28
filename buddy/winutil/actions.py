@@ -46,6 +46,28 @@ def open_device_manager() -> tuple[bool, str]:
     return _open(os.path.join(system32, "devmgmt.msc"))
 
 
+def open_link(url: str) -> tuple[bool, str]:
+    """Opens a web page in your browser. Only https links are accepted."""
+    if not url.startswith("https://"):
+        return False, "I only open secure web links."
+    return _open(url)
+
+
+def open_file(path: Path) -> tuple[bool, str]:
+    return _open(str(path))
+
+
+def show_in_folder(path: Path) -> tuple[bool, str]:
+    """Opens File Explorer with the file selected."""
+    explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+    try:
+        # Explorer wants this exact quoting; paths cannot contain double quotes.
+        subprocess.Popen(f'"{explorer}" /select,"{path}"')
+        return True, ""
+    except OSError as exc:
+        return False, f"I couldn't open the folder: {exc}"
+
+
 def open_drive(letter: str) -> tuple[bool, str]:
     """Shows the drive's top folder in File Explorer; runs nothing from it."""
     return _open(f"{letter[0]}:\\")

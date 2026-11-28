@@ -10,15 +10,17 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCursor, QIcon
+from PySide6.QtCore import QObject, QPoint, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon, QImage
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from buddy import config, mood as moods, phrases
+from buddy import config, mood as moods, phrases, screenshots, weather
 from buddy.alerts import Alert, AlertManager
 from buddy.conditions import CRITICAL, Condition, Evaluator
-from buddy.demo_data import DEMO_CHORES, DEMO_CULPRITS, DEMO_NUDGES
+from buddy.demo_data import (DEMO_CHORES, DEMO_CULPRITS, DEMO_HOBBIES, DEMO_NUDGES,
+                             DEMO_WEATHER)
 from buddy.history import History
 from buddy.models import Snapshot, fmt_size
 from buddy.mood import SIGNATURES, EmotionEngine, Look, wellness_score
@@ -26,10 +28,11 @@ from buddy.monitors import processes, recycle
 from buddy.monitors.worker import MonitorWorker
 from buddy.notices import QUIET_AFTER, Notice, NoticeBoard
 from buddy.nudges import BatteryCare, BreakTimer, Nudge
-from buddy.routine import CHORES, Routine, chore_values
+from buddy.routine import CHORES, HOBBIES, Routine, chore_values
 from buddy.stunts import (KARATE_MOVES, KARATE_SECONDS, LANDINGS, DropMemory,
                           item_name)
-from buddy.ui import character, theme
+from buddy.ui import art, character, theme
+from buddy.ui.about import AboutDialog
 from buddy.ui.bubble import Bubble
 from buddy.ui.dashboard import Dashboard, build_rows
 from buddy.ui.pet_window import PetWindow
@@ -42,6 +45,18 @@ log = logging.getLogger("buddy")
 
 HOVER_DELAY_MS = 350
 HELD_MS = 3500  # dangling longer than this earns a remark
+SHOT_AIM_MS = 1900  # the "3, 2, 1" before a screenshot
+SHOT_SETTLE_MS = 220  # time for Buddy to disappear from the screen before capturing
+SHOT_SNAP_SECONDS = 3.2
+WEATHER_REFRESH = 3 * 3600  # fetch again after this long
+WEATHER_RETRY = 30 * 60  # ... or this long after a failure
+WEATHER_STALE = 6 * 3600  # too old to pass on
+WEATHER_REPEAT = 3600  # mention it at most this often unasked
+HOBBY_MENU = [
+    ("paint", "Paint a picture"), ("weather", "Weather and news"), ("read", "Read a book"),
+    ("dance", "Dance"), ("ball", "Juggle"), ("exercise", "Exercise"), ("tea", "Have tea"),
+    ("bubbles", "Blow bubbles"),
+]
 
 
 class BuddyController(QObject):
@@ -49,6 +64,9 @@ class BuddyController(QObject):
     snapshot_ready = Signal(object)
     action_finished = Signal(str, bool, str)
     culprit_found = Signal(int, object)
+    shot_saved = Signal(bool, str)
+    weather_ready = Signal(object, str, bool)  # report or None, problem, asked for
+    painting_saved = Signal(bool, str, str)  # ok, path, title
 
     def __init__(self, app: QApplication, demo: bool = False):
         super().__init__()
@@ -67,6 +85,15 @@ class BuddyController(QObject):
         self._settings_dialog: SettingsDialog | None = None
         self._lookup: tuple | None = None  # a bubble waiting to learn the culprit
         self._lookup_count = 0
+        self._shooting = False  # a screenshot is being posed for, taken or saved
+        self._shot_hidden: list = []
+        self.weather: weather.Report | None = None
+        self.fetch_weather = weather.fetch
+        self._weather_at = self._weather_due = self._weather_told = 0.0
+        self._weather_busy = False
+        self._headline = 0  # which headline to mention next
+        self._painting: str | None = None  # title of the picture on the easel
+        self._asked_hobby: str | None = None  # chosen from the menu: always narrated
         self._pets: list[float] = []
         self._last_pet_line = self._last_pet_sound = 0.0
         self.find_culprit = processes.find
@@ -76,6 +103,7 @@ class BuddyController(QObject):
             self.store.settings["check_network"] = True
             # The tour schedules its own chores and naps.
             self.store.settings.update(chores=False, naps=False, chattiness="chatty",
+                                       hobbies=False,
                                        frozen_after_seconds=0)
             self.alerts = AlertManager(self.state["snoozes"], gap=0, settle={})
         else:
@@ -109,6 +137,9 @@ class BuddyController(QObject):
         self.pet.noticed.connect(self._noticed)
         self.pet.items_dropped.connect(self._items_dropped)
         self.culprit_found.connect(self._on_culprit)
+        self.shot_saved.connect(self._on_shot_saved)
+        self.weather_ready.connect(self._on_weather)
+        self.painting_saved.connect(self._on_painting_saved)
         self.pet.menu_requested.connect(self.show_menu)
         self.pet.hover_changed.connect(self._hover_changed)
         self.pet.moved.connect(self._pet_moved)
@@ -169,7 +200,7 @@ class BuddyController(QObject):
     def _apply_settings(self) -> None:
         s = self.settings
         self.pet.configure(s["scale"], s["walk"], s["drop_to_floor"],
-                           s["watch_pointer"], s["watch_distance_cm"])
+                           s["watch_pointer"], s["watch_distance_cm"], s["skin"], s["topper"])
         self.sound.muted = not s["sound"]
 
     # -- monitoring -------------------------------------------------------------
@@ -227,18 +258,27 @@ class BuddyController(QObject):
             quiet=self.alerts.quiet_keys(now),
             activity=activity)
         self.pet.set_look(self.look)
-        if activity.started and self.look.prop == CHORES[activity.chore][1]:
-            self._narrate(activity.chore)
+        if activity.finished == "paint":
+            self._finish_painting()
+        elif self._painting and activity.hobby != "paint" \
+                and activity.state not in ("waking",):
+            self._painting = self.pet.art = None  # interrupted: nothing is saved
+        if activity.started:
+            if activity.state == "chore" and self.look.prop == CHORES[activity.chore][1]:
+                self._narrate(activity.chore)
+            elif activity.state == "hobby" and self.look.prop == HOBBIES[activity.hobby][1]:
+                self._start_hobby(activity.hobby)
         score = wellness_score(self.snapshot, self.conditions)
         tip = f"Buddy: {self.look.mood}, wellness {score}/100"
         if self.snapshot and self.snapshot.cpu is not None:
             tip += f"\nCPU {self.snapshot.cpu:.0f}%  RAM {self.snapshot.ram or 0:.0f}%"
         if tip != self.tray.toolTip():
             self.tray.setToolTip(tip)
-        key = (self.look.mood, self.look.tint)
+        key = (self.look.mood, self.look.tint, self.settings["skin"], self.settings["topper"])
         if key != self._tray_look:
             self._tray_look = key
-            self.tray.setIcon(QIcon(character.head_icon(*key)))
+            mood, tint, skin, topper = key
+            self.tray.setIcon(QIcon(character.head_icon(mood, tint, skin=skin, topper=topper)))
 
     # -- everyday life ------------------------------------------------------------
 
@@ -251,7 +291,182 @@ class BuddyController(QObject):
         return self.routine.update(
             now, calm=calm, idle=snap.idle if snap else 0.0, available=available,
             chores=s["chores"], every=s["chore_minutes"] * 60,
-            naps=s["naps"], nap_after=s["nap_after_seconds"])
+            naps=s["naps"], nap_after=s["nap_after_seconds"],
+            hobbies=self._available_hobbies(now))
+
+    # -- hobbies --------------------------------------------------------------------
+
+    def _available_hobbies(self, now: float) -> list[str]:
+        """What Buddy may start on their own right now."""
+        s = self.settings
+        if not s["hobbies"] or self.dnd or not self.pet.isVisible():
+            return []
+        result = []
+        for hobby in HOBBIES:
+            if hobby == "paint" and not (s["painting"] and self._paintings_left()):
+                continue
+            if hobby == "weather" and not (
+                    self.weather and s["chattiness"] != "quiet"
+                    and now - self._weather_at < WEATHER_STALE
+                    and now - self._weather_told >= WEATHER_REPEAT):
+                continue
+            result.append(hobby)
+        return result
+
+    def do_hobby(self, hobby: str) -> None:
+        """Chosen from the menu."""
+        if self.conditions:
+            self.say("Let's sort out what's bothering me first!", seconds=5)
+            return
+        if hobby == "weather" and not self.demo:
+            if not self.settings["weather_city"]:
+                self.say("Tell me your city under Settings > Personality first.")
+                return
+            if not (self.weather and time.time() - self._weather_at < WEATHER_STALE):
+                self.say("Fetching the weather...", seconds=5)
+                self._request_weather(asked=True)
+                return
+        self._asked_hobby = hobby
+        self.engine.interrupt()
+        self.routine.force(hobby, time.time())
+        self.refresh_look()
+
+    def _start_hobby(self, hobby: str) -> None:
+        asked, self._asked_hobby = self._asked_hobby == hobby, None
+        if hobby == "paint":
+            self.pet.art, self._painting = art.create()
+        if hobby == "weather":
+            self._tell_weather(asked)
+            return
+        chattiness = self.settings["chattiness"]
+        if chattiness == "chatty" or asked or (chattiness == "normal" and random.random() < 0.4):
+            self._chatter(phrases.hobby_line(hobby), seconds=6)
+
+    def _paintings_left(self) -> bool:
+        record = self.state["paintings"]
+        return record["date"] != datetime.now().date().isoformat() \
+            or record["count"] < self.settings["paintings_per_day"]
+
+    def paintings_folder(self):
+        return screenshots.folder(
+            self.settings["paintings_folder"],
+            QStandardPaths.writableLocation(QStandardPaths.PicturesLocation), "Buddy Paintings")
+
+    def _finish_painting(self) -> None:
+        image, title, self.pet.art, self._painting = self.pet.art, self._painting, None, None
+        if image is None or title is None:
+            return
+        if self.demo:
+            self._chatter(f"I painted \"{title}\"! (Demo mode: not saved.)")
+            return
+        today = datetime.now().date().isoformat()
+        record = self.state["paintings"]
+        if record["date"] != today:
+            record.update(date=today, count=0)
+        record["count"] += 1
+        self.store.save()
+        directory = self.paintings_folder()
+
+        def save():
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                path = screenshots.next_path(directory, datetime.now(), "Painting")
+                ok = image.save(str(path), "PNG")
+            except OSError:
+                log.exception("Could not save the painting")
+                ok, path = False, directory
+            self.painting_saved.emit(ok, str(path), title)
+
+        threading.Thread(target=save, name="buddy-painting", daemon=True).start()
+
+    def _on_painting_saved(self, ok: bool, saved: str, title: str) -> None:
+        if self.settings["chattiness"] == "quiet" or self.dnd or not self.pet.isVisible():
+            return
+        if not ok:
+            self._chatter("I finished a painting but couldn't save it.")
+            return
+        if self.bubble.isVisible() and self.bubble.has_actions:
+            return
+        path = Path(saved)
+        self.bubble.show_message(
+            f"I painted \"{title}\"! It's in {path.parent.name}.",
+            actions=[("Look", lambda: self._screenshot_action(actions.open_file, path)),
+                     ("Show folder",
+                      lambda: self._screenshot_action(actions.show_in_folder, path))],
+            seconds=12)
+        self._place_bubble()
+
+    # -- weather --------------------------------------------------------------------
+
+    def _maybe_fetch_weather(self, now: float) -> None:
+        if self.demo or not self.settings["weather_city"] or not self.settings["hobbies"]:
+            return
+        if now >= self._weather_due and self.pet.isVisible() and not self.dnd:
+            self._request_weather()
+
+    def _request_weather(self, asked: bool = False) -> None:
+        if self._weather_busy:
+            return
+        self._weather_busy = True
+        self._weather_due = time.time() + WEATHER_RETRY
+        city, fetch = self.settings["weather_city"], self.fetch_weather
+
+        def work():
+            import pythoncom
+
+            pythoncom.CoInitialize()
+            try:
+                report, problem = fetch(city), ""
+            except weather.WeatherError as exc:
+                report, problem = None, str(exc)
+            except Exception:
+                log.exception("Weather fetch failed")
+                report, problem = None, "Something went wrong fetching the weather."
+            finally:
+                pythoncom.CoUninitialize()
+            self.weather_ready.emit(report, problem, asked)
+
+        threading.Thread(target=work, name="buddy-weather", daemon=True).start()
+
+    def _on_weather(self, report, problem: str, asked: bool) -> None:
+        self._weather_busy = False
+        if report is None:
+            log.info("No weather: %s", problem)
+            if asked:
+                self.say(problem)
+            return
+        now = time.time()
+        self.weather, self._weather_at = report, now
+        self._weather_due = now + WEATHER_REFRESH
+        if asked:
+            self.do_hobby("weather")
+
+    def _tell_weather(self, asked: bool) -> None:
+        report = DEMO_WEATHER if self.demo else self.weather
+        if report is None or (self.settings["chattiness"] == "quiet" and not asked):
+            return
+        headline = None
+        if report.headlines:
+            headline = report.headlines[self._headline % len(report.headlines)]
+            self._headline += 1
+        self._weather_told = time.time()
+        busy = self.bubble.isVisible() and self.bubble.has_actions
+        if self.dnd or not self.pet.isVisible() or (busy and not asked):
+            return
+        buttons = []
+        if headline is not None:
+            buttons = [("Read more", lambda: self.open_news(headline.link))]
+        self.bubble.show_message(phrases.weather_line(report, headline), actions=buttons,
+                                 seconds=18)
+        self._place_bubble()
+
+    def open_news(self, link: str) -> None:
+        if self.demo:
+            self.say("Demo mode: that story is made up.", seconds=4)
+        elif link.startswith(weather.NEWS_LINK_PREFIX):
+            ok, message = actions.open_link(link)
+            if not ok:
+                self.say(message)
 
     def _chatter(self, text: str, seconds: float = 6) -> None:
         """Small talk: only on screen, and never over a bubble that has buttons."""
@@ -292,6 +507,115 @@ class BuddyController(QObject):
         if not self.dnd:
             self.sound.play("karate")
         self._chatter(phrases.karate_line(name), seconds=6)
+
+    # -- screenshots ----------------------------------------------------------------
+
+    def take_screenshot(self) -> None:
+        """Only ever runs because you asked. Buddy poses, steps out of the picture,
+        takes it and saves it on this computer."""
+        if self._shooting:
+            return
+        self._shooting = True
+        self._lookup = None
+        self.dashboard.hide()
+        self.bubble.hide()
+        self.routine.poke(time.time())
+        self.engine.interrupt()
+        self.refresh_look()
+        if self.pet.isVisible():
+            self.pet.perform_stunt("photo_aim", SHOT_AIM_MS / 1000 + 2, "photo_camera")
+            QTimer.singleShot(SHOT_AIM_MS, self._clear_the_view)
+        else:
+            QTimer.singleShot(SHOT_SETTLE_MS * 2, self._clear_the_view)  # let the menu close
+
+    def _clear_the_view(self) -> None:
+        windows = (self.pet, self.bubble, self.dashboard, self.summary_popup)
+        self._shot_hidden = [w for w in windows if w.isVisible()]
+        for window in self._shot_hidden:
+            window.setWindowOpacity(0.0)  # keeps them alive, unlike hide()
+        QTimer.singleShot(SHOT_SETTLE_MS, self._capture)
+
+    def grab_screen(self) -> QImage:
+        """The whole of the screen Buddy is on."""
+        screen = QGuiApplication.screenAt(self.pet.geometry().center()) \
+            or QGuiApplication.primaryScreen()
+        return screen.grabWindow(0).toImage()
+
+    def screenshot_folder(self):
+        return screenshots.folder(
+            self.settings["screenshot_folder"],
+            QStandardPaths.writableLocation(QStandardPaths.PicturesLocation))
+
+    def _capture(self) -> None:
+        image = None
+        try:
+            if not self.demo:
+                image = self.grab_screen()
+        finally:
+            for window in self._shot_hidden:
+                window.setWindowOpacity(1.0)
+            self._shot_hidden = []
+        if self.pet.isVisible():
+            self.pet.perform_stunt("photo_snap", SHOT_SNAP_SECONDS, "photo_camera")
+        self.sound.play("shutter")
+        if self.demo:
+            self._shooting = False
+            self._chatter("Click! (Demo mode: no picture was saved.)")
+            return
+        if image is None or image.isNull():
+            self.shot_saved.emit(False, "")
+            return
+        directory = self.screenshot_folder()
+
+        def save():
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                path = screenshots.next_path(directory, datetime.now())
+                ok = image.save(str(path), "PNG")
+            except OSError:
+                log.exception("Could not save the screenshot")
+                ok, path = False, directory
+            self.shot_saved.emit(ok, str(path))
+
+        threading.Thread(target=save, name="buddy-screenshot", daemon=True).start()
+
+    def _on_shot_saved(self, ok: bool, saved: str) -> None:
+        self._shooting = False
+        if not ok:
+            self.say("Sorry, I couldn't save that picture.")
+            return
+        path = Path(saved)
+        self._show_picture(f"Click! Saved \"{path.name}\" in {path.parent.name}.", path)
+
+    def _show_picture(self, text: str, path: Path) -> None:
+        """A bubble with things to do with a saved screenshot."""
+        if not self.pet.isVisible() or self.dnd:
+            self.say(text)
+            return
+        self.bubble.show_message(
+            text,
+            actions=[("Open", lambda: self._screenshot_action(actions.open_file, path)),
+                     ("Show folder",
+                      lambda: self._screenshot_action(actions.show_in_folder, path)),
+                     ("Copy", lambda: self.copy_screenshot(path))],
+            seconds=15)
+        self._place_bubble()
+
+    def _screenshot_action(self, action, path: Path) -> None:
+        if not path.exists():
+            self.say("That picture isn't there anymore.")
+            return
+        ok, message = action(path)
+        if not ok:
+            self.say(message)
+
+    def copy_screenshot(self, path: Path) -> None:
+        image = QImage(str(path))
+        if image.isNull():
+            self.say("That picture isn't there anymore.")
+            return
+        QGuiApplication.clipboard().setImage(image)
+        self.say("Copied. Paste it wherever you like.", seconds=4)
 
     def _picked_up(self) -> None:
         self._hover_timer.stop()
@@ -717,6 +1041,24 @@ class BuddyController(QObject):
             add("Pet Buddy", self.pet_buddy)
             menu.addSeparator()
         has_battery = self.snapshot is None or self.snapshot.battery is not None
+        play = menu.addMenu("Activities")
+        for hobby, label in HOBBY_MENU:
+            play.addAction(label, lambda h=hobby: self.do_hobby(h))
+        play.addSeparator()
+        play.addAction("Open Buddy's paintings", self.open_paintings)
+        skin_menu = menu.addMenu("Skin")
+        for key, (label, _colors) in character.SKINS.items():
+            skin_action = skin_menu.addAction(label)
+            skin_action.setCheckable(True)
+            skin_action.setChecked(self.settings["skin"] == key)
+            skin_action.triggered.connect(lambda _=False, k=key: self.set_skin(k))
+        topper_menu = menu.addMenu("Topper")
+        for key, (label, _draw) in character.TOPPERS.items():
+            topper_action = topper_menu.addAction(label)
+            topper_action.setCheckable(True)
+            topper_action.setChecked(self.settings["topper"] == key)
+            topper_action.triggered.connect(lambda _=False, k=key: self.set_topper(k))
+        add("Take a screenshot", self.take_screenshot, enabled=not self._shooting)
         add("Empty Recycle Bin…", self.empty_recycle_bin, enabled=not self._emptying)
         add("Open Storage settings", lambda: self.run_action("storage"))
         add("Open Task Manager", lambda: self.run_action("taskmgr"))
@@ -732,6 +1074,7 @@ class BuddyController(QObject):
         add("Today's summary", self.show_summary)
         menu.addSeparator()
         add("Settings…", self.open_settings)
+        add("About Buddy", self.open_about)
         if not tray:
             add("Hide Buddy", self.toggle_visible)
         add("Quit", self.app.quit)
@@ -777,6 +1120,29 @@ class BuddyController(QObject):
         self.sound.muted = not self.settings["sound"]
         self.store.save()
 
+    def set_skin(self, name: str) -> None:
+        if name not in character.SKINS or name == self.settings["skin"]:
+            return
+        self.settings["skin"] = name
+        self.pet.skin = name
+        self.pet.update()
+        self._tray_look = ()  # force the tray icon to redraw with the new colours
+        self.refresh_look()
+        self.store.save()
+
+    def set_topper(self, name: str) -> None:
+        if name not in character.TOPPERS or name == self.settings["topper"]:
+            return
+        self.settings["topper"] = name
+        self.pet.topper = name
+        self.pet.update()
+        self._tray_look = ()
+        self.refresh_look()
+        self.store.save()
+
+    def open_about(self) -> None:
+        AboutDialog(None).exec()
+
     def open_settings(self) -> None:
         if self._settings_dialog is not None:
             self._settings_dialog.raise_()
@@ -794,6 +1160,8 @@ class BuddyController(QObject):
                 return
             new = dialog.result_settings
             thresholds_changed = new["thresholds"] != self.settings["thresholds"]
+            if new["weather_city"] != self.settings["weather_city"]:
+                self.weather, self._weather_due, self._weather_told = None, 0.0, 0.0
             self.store.settings = new
             if blocked is None and dialog.autostart.isChecked() != was_on:
                 try:
@@ -811,6 +1179,15 @@ class BuddyController(QObject):
         finally:
             self._settings_dialog = None
             dialog.deleteLater()
+
+    def open_paintings(self) -> None:
+        directory = self.paintings_folder()
+        if not directory.is_dir():
+            self.say("I haven't finished a painting yet.", seconds=5)
+            return
+        ok, message = actions.open_file(directory)
+        if not ok:
+            self.say(message)
 
     def show_summary(self) -> None:
         self.history.roll_over(datetime.now())
@@ -913,6 +1290,7 @@ class BuddyController(QObject):
             self.sound.play("summary")
         if self.pet.isVisible():
             self.pet.snap_to_screen()
+        self._maybe_fetch_weather(time.time())
         self.store.save()
 
     def _demo_scene(self, name: str) -> None:
@@ -939,6 +1317,13 @@ class BuddyController(QObject):
             self._karate("report.docx", False, False, "karate_kick")
         elif name == "karate: a folder":
             self._karate("Old Photos", True, True, "karate_chop")
+        elif name in DEMO_HOBBIES:
+            self.engine.interrupt()
+            # short enough for a painting to finish within its scene
+            self._asked_hobby = DEMO_HOBBIES[name]
+            self.routine.force(DEMO_HOBBIES[name], time.time(), 11)
+        elif name == "taking a photo":
+            self.take_screenshot()
         elif name == "a long drop":
             self.engine.interrupt()
             self.routine.poke(time.time())

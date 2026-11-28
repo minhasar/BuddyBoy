@@ -1,7 +1,8 @@
 # Buddy
 
 A small desktop pet for Windows that watches your PC's health and reacts to it.
-Everything runs locally: no chat, no accounts, no internet.
+Everything runs locally: no chat and no accounts. The internet is used only for
+one optional thing: weather news, if you enter a city.
 
 ## Run it
 
@@ -154,9 +155,28 @@ you share. When nothing is wrong:
   Recycle Bin, inspecting a drive, listening to the CPU, sorting memory blocks,
   noting the temperature or battery, watering their sprout or polishing the
   screen. Chores only look; they never clean or delete anything.
-* After 60 seconds with nothing to do they nap, waking with a stretch for the
-  next chore, a click, or any problem. If you are away for 5 minutes they sleep
-  until you are back.
+* After 60 seconds with nothing to do they enjoy a couple of hobbies, then nap
+  for a minute or two, and round again. A chore, a click or any problem wakes
+  them. If you are away for 5 minutes they sleep until you are back.
+
+**Hobbies:** reading, dancing, juggling, exercise, tea, blowing bubbles, painting
+and catching up on the weather. Start any of them from the right-click menu under
+**Activities**.
+
+**Painting:** the picture on the easel fills in as Buddy works, and a finished one
+is saved to `Pictures\Buddy Paintings`. Pictures are generated on your PC. An
+interrupted painting is discarded. Buddy saves at most 3 a day (adjustable), and
+never deletes any, so clear the folder whenever you like.
+
+**Weather and news:** enter a **Weather city** under **Settings > Personality**.
+Only then does Buddy use the internet for this: it sends that city name to
+[Open-Meteo](https://open-meteo.com/) (forecast data, CC BY 4.0, free for
+non-commercial use) and to Google News (headlines). Your location is never
+detected automatically. The forecast is refreshed every 3 hours and mentioned only
+while nothing else is going on, at most once an hour; *quiet* Buddy says nothing
+unless asked. **Read more** opens a headline in your browser. Headlines are
+picked by keyword, so an unrelated one can slip through, and they are not checked
+for accuracy: rely on official warnings for anything serious.
 
 **Settings > Personality** switches chores and naps on or off, sets their timing
 and chooses how talkative Buddy is: *quiet* (silent chores, no greetings),
@@ -194,6 +214,41 @@ under **Settings > Care**.
   Buddy suggests a charge limit or some time on battery, at most once a day.
   Dropping below 90 %, 30 minutes unplugged, or a day with Buddy not running
   restarts the count.
+
+### Screenshots
+
+Right-click Buddy (or the tray icon) and choose **Take a screenshot**. Buddy
+raises a camera, counts 3, 2, 1, steps out of the picture, captures the screen
+they are standing on, then flashes and holds up the print. The bubble offers
+**Open**, **Show folder** and **Copy**.
+
+Pictures are saved as PNG files in `Pictures\Buddy Screenshots` and are never
+overwritten. Set `screenshot_folder` in `buddy.json` to use another folder (quit
+Buddy before editing). Buddy only captures when you ask and uploads nothing, but
+if your Pictures folder is synced by OneDrive or similar, that service will copy
+them. The demo never captures the screen.
+
+### Skins
+
+Right-click Buddy and choose **Skin** (or **Settings > Behaviour > Buddy's skin**)
+for Classic, Ocean, Berry, Sunset, Charcoal or Honey. It's purely cosmetic and
+takes effect immediately, including the tray icon. A health warning (overheating,
+low battery, and so on) always shows its own colour regardless of skin, so a
+problem looks the same no matter which one you've picked.
+
+### Toppers
+
+Right-click Buddy and choose **Topper** (or **Settings > Behaviour > Buddy's
+topper**) for Sprout (the default), Cat ears, Flower, Antenna, Bow, Wings, Star
+or Top hat. Like skins, this is purely cosmetic, takes effect immediately, and
+keeps its own colour regardless of skin - the sprout is always green and the
+cat ears always brown, the same way a health tint always overrides a skin.
+Toppers still droop and wilt along with Buddy's mood, the way the sprout
+always has. A fully different body shape (a cat- or robot-shaped Buddy, say)
+would be a much bigger project - every one of Buddy's ~50 animations has
+hand/foot positions tuned to the current round body, so a new silhouette means
+re-tuning most of them. Toppers and skins are the quick way to personalise
+Buddy without that.
 
 ### Watching the pointer
 
@@ -286,6 +341,8 @@ Buddy/
     phrases.py           everything Buddy says
     nudges.py            break and battery-care reminders
     notices.py           camera, microphone and drive news
+    screenshots.py       where screenshots and paintings are saved
+    weather.py           forecast and headlines for your city
     petting.py           recognises petting
     routine.py           naps and chores
     stunts.py            reactions to drops and karate
