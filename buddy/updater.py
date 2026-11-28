@@ -129,18 +129,18 @@ SCRIPT = textwrap.dedent(r"""
                    -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 300 }}
         }}
         Set-Location $repo
-        # Native commands often write routine progress to stderr, which
-        # $ErrorActionPreference = "Stop" would otherwise treat as fatal.
-        $ErrorActionPreference = "Continue"
-        git pull --ff-only origin main *>> $log
-        $code = $LASTEXITCODE
-        $ErrorActionPreference = "Stop"
-        if ($code -ne 0) {{ throw "git pull failed" }}
-        $ErrorActionPreference = "Continue"
-        & "$repo\build.ps1" *>> $log
-        $code = $LASTEXITCODE
-        $ErrorActionPreference = "Stop"
-        if ($code -ne 0) {{ throw "build failed" }}
+        # Native commands (git, and build.ps1's own PyInstaller run) write
+        # routine progress to stderr. Redirecting that through PowerShell's
+        # own streams (*>>, 2>&1) wraps each line in a terminating error, even
+        # on success - so each step runs through cmd.exe instead, which
+        # redirects at the file-descriptor level and never does that.
+        # build.ps1 also runs as its own powershell.exe process: running it
+        # in-process here would share this script's scope, including the
+        # $ErrorActionPreference it sets for itself.
+        cmd /c "git pull --ff-only origin main >> `"$log`" 2>&1"
+        if ($LASTEXITCODE -ne 0) {{ throw "git pull failed" }}
+        cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$repo\build.ps1`" >> `"$log`" 2>&1"
+        if ($LASTEXITCODE -ne 0) {{ throw "build failed" }}
         Start-Process -FilePath "$repo\dist\Buddy\Buddy.exe"
         "{{0:u}} done" -f (Get-Date) | Out-File -FilePath $log -Append -Encoding utf8
     }} catch {{
