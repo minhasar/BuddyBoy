@@ -45,6 +45,7 @@ class PetWindow(QWidget):
     landed = Signal(float, float)
     menu_requested = Signal(QPoint)
     hover_changed = Signal(bool)
+    hover_moved = Signal()  # the pointer moved while over Buddy, still not pressed
     moved = Signal()
 
     def __init__(self):
@@ -53,6 +54,7 @@ class PetWindow(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setMouseTracking(True)  # petting happens with no button held
+        self.setCursor(Qt.PointingHandCursor)
         self.setWindowTitle("Buddy")
         self._petting = PettingDetector()
         self.scale = 1.0
@@ -354,6 +356,8 @@ class PetWindow(QWidget):
             y = event.position().y() / self.scale
             if character.on_body(x, y) and self._petting.feed(x, time.monotonic()):
                 self.petted.emit()
+            if self._hovered:
+                self.hover_moved.emit()
             return
         point = event.globalPosition().toPoint()
         if not self._dragging and (point - self._press).manhattanLength() > DRAG_THRESHOLD:

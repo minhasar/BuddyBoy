@@ -165,6 +165,46 @@ def test_menus_dashboard_and_summary(controller):
     assert c.summary_popup.title.text() == "1 warning today"
 
 
+def test_cursor_is_a_hand_over_buddy(controller):
+    c = controller()
+    assert c.pet.cursor().shape() == Qt.PointingHandCursor
+
+
+def test_dashboard_waits_for_the_pointer_to_rest(controller, monkeypatch):
+    monkeypatch.setattr(app_module, "DASHBOARD_IDLE_MS", 150)
+    c = controller()
+    c._hover_changed(True)
+    wait(80)
+    assert not c.dashboard.isVisible()  # not yet - under the idle delay
+    c._hover_moved()  # movement resets the idle countdown
+    wait(80)
+    assert not c.dashboard.isVisible()  # would have fired by now if not reset
+    wait(100)
+    assert c.dashboard.isVisible()  # finally held still long enough
+
+
+def test_dashboard_is_not_retriggered_once_shown(controller, monkeypatch):
+    monkeypatch.setattr(app_module, "DASHBOARD_IDLE_MS", 80)
+    c = controller()
+    c._hover_changed(True)
+    wait(150)
+    assert c.dashboard.isVisible()
+    c.dashboard.hide()
+    c._hover_moved()  # should not immediately reopen it on its own
+    wait(50)
+    assert not c.dashboard.isVisible()
+
+
+def test_leaving_hides_the_dashboard_and_resets_the_idle_timer(controller, monkeypatch):
+    monkeypatch.setattr(app_module, "DASHBOARD_IDLE_MS", 80)
+    c = controller()
+    c._hover_changed(True)
+    wait(150)
+    assert c.dashboard.isVisible()
+    c._hover_changed(False)
+    assert not c.dashboard.isVisible()
+
+
 def test_hide_show_and_snooze(controller):
     c = controller(demo=True)
     c.toggle_visible()

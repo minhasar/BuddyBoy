@@ -74,7 +74,7 @@ time.
 
 | Do this | To get |
 | --- | --- |
-| Hover | Mini dashboard: wellness score, CPU, RAM, drives, battery, health, bin, temperature, uptime |
+| Rest the pointer on Buddy, still, for 3 seconds | Mini dashboard: wellness score, CPU, RAM, drives, battery, health, bin, temperature, uptime |
 | Click | Buddy tells you what is on their mind |
 | Stroke the mouse back and forth over Buddy | Petting (also in the right-click menu) |
 | Drag | Move Buddy; they drop back to the bottom of the screen |

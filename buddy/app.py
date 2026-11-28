@@ -43,7 +43,7 @@ from buddy.winutil.sound import SoundPlayer
 
 log = logging.getLogger("buddy")
 
-HOVER_DELAY_MS = 350
+DASHBOARD_IDLE_MS = 3000  # the pointer must rest on Buddy, unmoving, this long
 HELD_MS = 3500  # dangling longer than this earns a remark
 SHOT_AIM_MS = 1900  # the "3, 2, 1" before a screenshot
 SHOT_SETTLE_MS = 220  # time for Buddy to disappear from the screen before capturing
@@ -146,13 +146,14 @@ class BuddyController(QObject):
         self.update_checked.connect(self._on_update_checked)
         self.pet.menu_requested.connect(self.show_menu)
         self.pet.hover_changed.connect(self._hover_changed)
+        self.pet.hover_moved.connect(self._hover_moved)
         self.pet.moved.connect(self._pet_moved)
         self.bubble.body_clicked.connect(self.show_menu)
         self.tray.activated.connect(self._tray_activated)
         self.snapshot_ready.connect(self.on_snapshot)
         self.action_finished.connect(self._on_action_finished)
 
-        self._hover_timer = self._timer(HOVER_DELAY_MS, self._show_dashboard, start=False)
+        self._hover_timer = self._timer(DASHBOARD_IDLE_MS, self._show_dashboard, start=False)
         self._hover_timer.setSingleShot(True)
         self._held_timer = self._timer(HELD_MS, self._held_too_long, start=False)
         self._held_timer.setSingleShot(True)
@@ -1317,6 +1318,12 @@ class BuddyController(QObject):
         else:
             self._hover_timer.stop()
             self.dashboard.hide()
+
+    def _hover_moved(self) -> None:
+        """Any movement resets the idle countdown, so the dashboard only shows
+        once the pointer has genuinely come to rest on Buddy."""
+        if not self.dashboard.isVisible():
+            self._hover_timer.start()
 
     def _update_dashboard(self) -> None:
         self.dashboard.set_data(build_rows(self.snapshot, self.conditions),
