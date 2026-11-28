@@ -129,10 +129,18 @@ SCRIPT = textwrap.dedent(r"""
                    -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 300 }}
         }}
         Set-Location $repo
+        # Native commands often write routine progress to stderr, which
+        # $ErrorActionPreference = "Stop" would otherwise treat as fatal.
+        $ErrorActionPreference = "Continue"
         git pull --ff-only origin main *>> $log
-        if ($LASTEXITCODE -ne 0) {{ throw "git pull failed" }}
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+        if ($code -ne 0) {{ throw "git pull failed" }}
+        $ErrorActionPreference = "Continue"
         & "$repo\build.ps1" *>> $log
-        if ($LASTEXITCODE -ne 0) {{ throw "build failed" }}
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+        if ($code -ne 0) {{ throw "build failed" }}
         Start-Process -FilePath "$repo\dist\Buddy\Buddy.exe"
         "{{0:u}} done" -f (Get-Date) | Out-File -FilePath $log -Append -Encoding utf8
     }} catch {{
