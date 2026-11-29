@@ -221,4 +221,8 @@ def test_start_update_launches_a_detached_script(monkeypatch, tmp_path):
     assert script_path.endswith(".ps1")
     content = open(script_path, encoding="utf-8").read()
     assert str(exe.parent) in content and "https://x/z.zip" in content and "4321" in content
-    assert launched["kwargs"]["creationflags"] & subprocess.DETACHED_PROCESS
+    flags = launched["kwargs"]["creationflags"]
+    assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+    # DETACHED_PROCESS prevents powershell.exe from ever running the script
+    # (verified live against the real exe) - it must stay out of this call.
+    assert not flags & subprocess.DETACHED_PROCESS

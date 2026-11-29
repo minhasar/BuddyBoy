@@ -244,10 +244,15 @@ def start_update(release: Release, work_dir: Path, current_pid: int | None) -> N
     handle, script_path = tempfile.mkstemp(suffix=".ps1", prefix="buddy-update-")
     os.close(handle)
     Path(script_path).write_text(script, encoding="utf-8")
+    # DETACHED_PROCESS looks like the right flag for "outlive this process",
+    # but powershell.exe needs at least a hidden console host to actually run -
+    # with it, the process starts and exits immediately without ever reaching
+    # the script. A Windows child survives its parent quitting regardless (no
+    # SIGHUP-style signal exists), so CREATE_NO_WINDOW alone is enough: it hides
+    # the console and still lets the script run.
     subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
-        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        | NO_WINDOW,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW,
         close_fds=True)
 
 
